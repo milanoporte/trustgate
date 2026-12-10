@@ -119,13 +119,14 @@ Environment overrides: `TRUSTGATE_DB`, `GENLAYER_BIN`, `SCANNER_ADDR`,
 python3 tests/test_trustgate.py
 ```
 
-43 tests, no network, no fixtures. They cover the CLI-output parser (the
+44 tests, no network, no fixtures. They cover the CLI-output parser (the
 fragile boundary, including malformed and deeply nested input), input
 validation, key hashing and revocation, per-key scoping of listings, the exact
-daily quota (no double-counting, and a boundary race that admits exactly one
-call when N threads hit the last free unit), the creation throttle, concurrent
-key creation never overshooting the cap, the job concurrency cap and slot
-release on start failure, and cache expiry.
+daily quota (no double-counting; a boundary race that admits exactly one call
+when N threads hit the last free unit; and midnight cross-over in both
+directions), the creation throttle, concurrent key creation never overshooting
+the cap, the job concurrency cap and slot release on start failure, and cache
+expiry.
 
 ## What this is not
 
