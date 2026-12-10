@@ -375,16 +375,31 @@ def hash_key(raw):
 def create_key(label):
     raw = "tg_" + secrets.token_urlsafe(24)
     key_id = "key_" + secrets.token_hex(6)
-    with db() as conn:
-        # Count and insert in one transaction: two concurrent requests must not
-        # both see the last free slot and overshoot MAX_ACTIVE_KEYS.
-        active = conn.execute("SELECT COUNT(*) AS n FROM keys WHERE revoked = 0").fetchone()["n"]
+    created = int(time.time())
+    # BEGIN IMMEDIATE takes a write lock before the COUNT, so two concurrent
+    # creators are serialised: the first commits its row before the second
+    # reads the count. A plain connect() would start the transaction only at
+    # INSERT, letting both see the same "49 active" and both insert.
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        active = conn.execute(
+            "SELECT COUNT(*) AS n FROM keys WHERE revoked = 0"
+        ).fetchone()["n"]
         if active >= MAX_ACTIVE_KEYS:
+            conn.rollback()
             raise ValueError("too many active keys; revoke one first")
         conn.execute(
             "INSERT INTO keys (id, label, hash, created_at) VALUES (?, ?, ?, ?)",
-            (key_id, label[:60], hash_key(raw), int(time.time())),
+            (key_id, label[:60], hash_key(raw), created),
         )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     return key_id, raw
 
 
@@ -498,35 +513,66 @@ def cache_drop(*names):
 
 
 QUOTA_LOCK = threading.Lock()
-QUOTA_RESERVED = {}
+QUOTA_DAY = None
+QUOTA_USED = {}
+
+
+def _quota_seed(key_id, day):
+    """Seed the in-memory meter from durable usage rows, once per UTC day.
+
+    The authoritative count for a key is the number of metered successful calls
+    recorded today. We read that from the DB once, then keep a single in-memory
+    counter that dispatch increments. Keeping *one* source under *one* lock
+    removes the window where a settling reservation and a fresh reservation
+    could both read the same total.
+    """
+    midnight = day * 86400
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM usage WHERE key_id = ? AND created_at >= ?"
+            " AND metered = 1 AND status < 400",
+            (key_id, midnight),
+        ).fetchone()
+    QUOTA_USED[key_id] = row["n"]
 
 
 def reserve_call(key_id):
     """Atomically claim one unit of the daily quota.
 
-    `usage` rows are only written after a handler finishes, so several requests
-    in flight at once would all read the same "under limit" count and every one
-    would proceed. A reservation is taken under a lock first so N parallel
-    callers cannot exceed the cap. The caller must `settle_call` exactly once
-    when the request ends: on success the usage row is the durable record and
-    the reservation is just released; on failure it is released too (a rejected
-    request does not consume quota).
+    The whole check-and-increment happens under QUOTA_LOCK against a single
+    counter that starts from the durable count, so N parallel callers can never
+    exceed MAX_CALLS_PER_KEY and a finished request cannot both leave a usage
+    row and be re-counted from a stale reservation.
     """
+    global QUOTA_DAY
     with QUOTA_LOCK:
-        used = key_calls_today(key_id) + QUOTA_RESERVED.get(key_id, 0)
-        if used >= MAX_CALLS_PER_KEY:
+        day = int(time.time()) // 86400
+        if QUOTA_DAY != day:
+            QUOTA_DAY = day
+            QUOTA_USED.clear()
+        if key_id not in QUOTA_USED:
+            _quota_seed(key_id, day)
+        if QUOTA_USED[key_id] >= MAX_CALLS_PER_KEY:
             return False
-        QUOTA_RESERVED[key_id] = QUOTA_RESERVED.get(key_id, 0) + 1
+        QUOTA_USED[key_id] += 1
     return True
 
 
-def settle_call(key_id):
+def settle_call(key_id, success):
+    """Release the quota unit taken by reserve_call.
+
+    On success the call stays counted (the in-memory meter already holds it and a
+    durable usage row is written by the caller). On failure the unit is returned,
+    because a rejected request must not consume quota.
+    """
+    if success:
+        return
     with QUOTA_LOCK:
-        current = QUOTA_RESERVED.get(key_id, 0)
+        current = QUOTA_USED.get(key_id, 0)
         if current <= 1:
-            QUOTA_RESERVED.pop(key_id, None)
+            QUOTA_USED.pop(key_id, None)
         else:
-            QUOTA_RESERVED[key_id] = current - 1
+            QUOTA_USED[key_id] = current - 1
 
 
 KEY_ISSUED = {}
@@ -816,10 +862,11 @@ class Handler(BaseHTTPRequestHandler):
 
         ms = int((time.time() - started) * 1000)
         if key:
-            # Only requests that took a reservation release one; polling and
-            # other unmetered reads never reserved anything.
+            # The quota unit is held in one in-memory counter under one lock.
+            # A successful metered call keeps its unit (a durable usage row is
+            # written below for reseeding); a failed or unmetered one returns it.
             if quota:
-                settle_call(key["id"])
+                settle_call(key["id"], success=(status < 400))
             if status < 400:
                 bump_key(key["id"])
         log_usage(key["id"] if key else None, path, status, ms,

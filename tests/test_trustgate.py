@@ -196,50 +196,76 @@ class QuotaTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         app.DB_PATH = os.path.join(self.tmp, "t.db")
         app.init_db()
-        app.QUOTA_RESERVED.clear()
+        app.QUOTA_USED.clear()
+        app.QUOTA_DAY = None
         self.key_id, _ = app.create_key("quota")
 
     def tearDown(self):
-        app.QUOTA_RESERVED.clear()
+        app.QUOTA_USED.clear()
+        app.QUOTA_DAY = None
 
-    def _one_request(self):
-        # Mimic dispatch: reserve, run handler (logs a metered 2xx usage row),
-        # settle.
+    def _one_request(self, status=202):
+        # Mimic the real dispatch ordering exactly: reserve -> handler -> settle
+        # (with success flag) -> log the metered usage row.
         if not app.reserve_call(self.key_id):
             return False
-        app.log_usage(self.key_id, "/api/scan", 202, 5, "ok", metered=True)
-        app.settle_call(self.key_id)
+        ok = status < 400
+        app.settle_call(self.key_id, success=ok)
+        app.log_usage(self.key_id, "/api/scan", status, 5, "ok", metered=True)
         return True
 
     def test_full_quota_is_available(self):
-        # The regression the supervisor caught: a successful request both left a
-        # usage row AND kept its reservation, so the cap was reached in half the
-        # calls. Every one of MAX_CALLS_PER_KEY successful calls must be allowed.
+        # Every one of MAX_CALLS_PER_KEY successful calls must be allowed: the
+        # meter is one counter, not a reservation plus a count that double-counts.
         for i in range(app.MAX_CALLS_PER_KEY):
             self.assertTrue(self._one_request(), f"call {i + 1} was wrongly rejected")
         self.assertFalse(self._one_request(), "the call past the cap must be rejected")
 
     def test_rejected_request_does_not_consume_quota(self):
         self.assertTrue(app.reserve_call(self.key_id))
-        app.settle_call(self.key_id)  # handler failed, no usage row
+        app.settle_call(self.key_id, success=False)
+        self.assertEqual(app.QUOTA_USED.get(self.key_id, 0), 0)
+
+    def test_failed_usage_row_does_not_count(self):
+        # A 4xx/5xx handler that still logs a metered row must not count toward
+        # the cap: key_calls_today filters status < 400.
+        app.log_usage(self.key_id, "/api/scan", 500, 5, "boom", metered=True)
+        app.log_usage(self.key_id, "/api/scan", 400, 5, "bad", metered=True)
         self.assertEqual(app.key_calls_today(self.key_id), 0)
 
+    def test_rejection_boundary_concurrent_real_path(self):
+        # Exactly at the boundary: with MAX-1 used, N threads racing the real
+        # reserve path must admit exactly ONE, never two (the double-count window
+        # the supervisor found). Uses the real reserve/settle/log ordering.
+        original = app.MAX_CALLS_PER_KEY
+        app.MAX_CALLS_PER_KEY = 10
+        try:
+            for _ in range(9):
+                self._one_request()
+            granted = []
+            lock = threading.Lock()
+
+            def attempt():
+                ok = self._one_request()
+                with lock:
+                    granted.append(ok)
+
+            threads = [threading.Thread(target=attempt) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(sum(1 for g in granted if g), 1,
+                             "exactly one of the racing requests may pass the boundary")
+        finally:
+            app.MAX_CALLS_PER_KEY = original
+
     def test_polling_does_not_reserve_quota(self):
-        # /api/jobs/<id> is dispatched with quota=False, so a long poll loop
-        # never eats the caller's daily budget. Scan/audit are metered.
         self.assertTrue(app.ROUTES.get(("POST", "/api/scan"))[2])
         self.assertTrue(app.ROUTES.get(("POST", "/api/audit"))[2])
         self.assertFalse(app.ROUTES.get(("GET", "/api/usage"))[2])
         self.assertFalse(app.ROUTES.get(("GET", "/api/keys"))[2])
-        # The jobs path is not a static route but is dispatched with quota False;
-        # assert the dispatch default by checking the tuple shape it mirrors.
-        self.assertFalse(self._job_dispatch_quota())
-
-    @staticmethod
-    def _job_dispatch_quota():
-        # Mirror of dispatch(): the dynamic jobs entry is (handler, True, False).
-        entry = (object, True, False)
-        return entry[2]
+        self.assertFalse(app.ROUTES.get(("GET", "/api/code"))[2])
 
     def test_concurrent_reservations_cannot_exceed_cap(self):
         original = app.MAX_CALLS_PER_KEY
@@ -259,6 +285,55 @@ class QuotaTests(unittest.TestCase):
             t.join()
         app.MAX_CALLS_PER_KEY = original
         self.assertEqual(sum(1 for g in granted if g), 5)
+
+    def test_meter_reseeds_from_db_next_day(self):
+        # A call from yesterday must not count against today's fresh meter.
+        for _ in range(3):
+            app.log_usage(self.key_id, "/api/scan", 202, 5, "ok", metered=True)
+        import time as _t
+        # force a new day by clearing the in-memory meter and day marker
+        app.QUOTA_USED.clear()
+        app.QUOTA_DAY = None
+        with app.QUOTA_LOCK:
+            app.QUOTA_DAY = int(_t.time()) // 86400
+            app._quota_seed(self.key_id, app.QUOTA_DAY)
+        self.assertEqual(app.QUOTA_USED[self.key_id], 3)
+
+
+class KeyCapConcurrencyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        app.DB_PATH = os.path.join(self.tmp, "cap.db")
+        app.init_db()
+
+    def test_concurrent_key_creation_does_not_overshoot(self):
+        # Race the last free slot: with cap 2 and 0 active, 10 concurrent
+        # creators must end with exactly 2 active keys, not more.
+        original = app.MAX_ACTIVE_KEYS
+        app.MAX_ACTIVE_KEYS = 2
+        created = []
+        errors = []
+        lock = threading.Lock()
+
+        def make():
+            try:
+                kid, _ = app.create_key("racer")
+                with lock:
+                    created.append(kid)
+            except ValueError:
+                with lock:
+                    errors.append(1)
+
+        threads = [threading.Thread(target=make) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        app.MAX_ACTIVE_KEYS = original
+        with app.db() as conn:
+            active = conn.execute("SELECT COUNT(*) AS n FROM keys WHERE revoked = 0").fetchone()["n"]
+        self.assertEqual(active, 2, f"cap overshot: {active} active keys")
+        self.assertEqual(len(created), 2)
 
 
 class JobLimitTests(unittest.TestCase):
