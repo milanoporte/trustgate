@@ -1,0 +1,19 @@
+# runtime state — never commit
+trustgate.db
+trustgate.db-journal
+trustgate.db-wal
+service.log
+SMOKE_KEY.txt
+DEMO_KEY.txt
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# editor / os
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

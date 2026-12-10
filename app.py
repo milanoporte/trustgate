@@ -1,0 +1,920 @@
+#!/usr/bin/env python3
+"""TrustGate -- a small, dependency-free HTTP API in front of two GenLayer
+Intelligent Contracts deployed on Studio testnet.
+
+Why it exists: the contracts are useful primitives, but a developer cannot
+"just use" a chain read from inside a normal backend. TrustGate gives them a
+JSON API with API keys, usage accounting and a job model for the slow
+consensus writes, plus a browser dashboard that reads the same state.
+
+Design constraints (deliberate):
+  * Python standard library only. No pip install, no virtualenv, no sudo.
+  * Never holds a private key. Every chain action goes through the local
+    `genlayer` CLI, which owns the account.
+  * Writes are asynchronous: consensus takes tens of seconds, so the API
+    returns a job id immediately and the caller polls.
+  * Every request is logged with key id, endpoint, latency and outcome.
+
+Run:
+    python3 app.py --port 8099
+"""
+
+import argparse
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATIC = os.path.join(HERE, "static")
+DB_PATH = os.environ.get("TRUSTGATE_DB", os.path.join(HERE, "trustgate.db"))
+GENLAYER = os.environ.get("GENLAYER_BIN", os.path.expanduser("~/.local/bin/genlayer"))
+
+SCANNER = os.environ.get("SCANNER_ADDR", "0x9B691BA4Db273bfA270D8b4aC7e283F0389B3e6c")
+AUDITOR = os.environ.get("AUDITOR_ADDR", "0xc25C7FD789cD5bdb0EEfA6F0f524eb6a78e3B29A")
+
+TRANSIENT = re.compile(
+    r"fetch failed|ETIMEDOUT|ENETUNREACH|Unable to read the Studio chain id|"
+    r"socket hang up|ECONNRESET|Unexpected token '<'|timed out",
+    re.IGNORECASE,
+)
+
+MAX_CONTENT = 8000
+MAX_TASK = 2000
+MAX_CRITERIA = 4000
+MAX_OUTPUT = 12000
+MAX_JOBS = 400
+MAX_ACTIVE_KEYS = 50
+MAX_CALLS_PER_KEY = 200
+
+# ---------------------------------------------------------------- chain calls
+
+
+def _run_cli(argv, timeout=180, attempts=5):
+    """Run the genlayer CLI, retrying only on transient network failures."""
+    last = ""
+    for attempt in range(attempts):
+        try:
+            proc = subprocess.run(
+                argv, capture_output=True, timeout=timeout,
+                env={**os.environ, "NO_COLOR": "1", "CI": "1"},
+            )
+        except subprocess.TimeoutExpired:
+            last = "cli timeout"
+            time.sleep(3)
+            continue
+
+        out = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", errors="replace")
+        if TRANSIENT.search(out) or "sim_getFeeConfig" in out:
+            last = out.strip()[-400:]
+            time.sleep(4 + attempt * 3)
+            continue
+        return proc.returncode, out
+    return 1, last
+
+
+def _parse_jsish(text):
+    """Parse the CLI's python-ish/JS-ish value rendering.
+
+    The CLI prints objects like ``{'a': 1, b: false, c: [1, 2]}``: keys may be
+    unquoted, booleans are lowercase, strings may use either quote style. Neither
+    json nor ast can read that, so this walks it with a tiny tokenizer.
+    """
+    position = 0
+    length = len(text)
+
+    def skip():
+        nonlocal position
+        while position < length and text[position] in " \t\r\n":
+            position += 1
+
+    def parse_string(quote):
+        nonlocal position
+        position += 1
+        buf = []
+        while position < length:
+            char = text[position]
+            if char == "\\" and position + 1 < length:
+                buf.append(text[position + 1])
+                position += 2
+                continue
+            if char == quote:
+                position += 1
+                return "".join(buf)
+            buf.append(char)
+            position += 1
+        return "".join(buf)
+
+    def parse_bare():
+        nonlocal position
+        start = position
+        while position < length and text[position] not in ",:]}":
+            position += 1
+        raw = text[start:position].strip()
+        if raw in ("true", "True"):
+            return True
+        if raw in ("false", "False"):
+            return False
+        if raw in ("null", "None", "undefined"):
+            return None
+        try:
+            return int(raw)
+        except Exception:
+            pass
+        try:
+            return float(raw)
+        except Exception:
+            return raw
+
+    def parse_value():
+        nonlocal position
+        skip()
+        if position >= length:
+            raise ValueError("unexpected end")
+        char = text[position]
+        if char == "{":
+            position += 1
+            result = {}
+            while True:
+                skip()
+                if position < length and text[position] == "}":
+                    position += 1
+                    return result
+                if position < length and text[position] in "'\"":
+                    key = parse_string(text[position])
+                else:
+                    start = position
+                    while position < length and text[position] not in ":,}":
+                        position += 1
+                    key = text[start:position].strip()
+                skip()
+                if position < length and text[position] == ":":
+                    position += 1
+                result[key] = parse_value()
+                skip()
+                if position < length and text[position] == ",":
+                    position += 1
+        if char == "[":
+            position += 1
+            items = []
+            while True:
+                skip()
+                if position < length and text[position] == "]":
+                    position += 1
+                    return items
+                items.append(parse_value())
+                skip()
+                if position < length and text[position] == ",":
+                    position += 1
+        if char in "'\"":
+            return parse_string(char)
+        return parse_bare()
+
+    return parse_value()
+
+
+def _balanced_prefix(text):
+    """Return the balanced {...} or [...] starting at text[0], or None."""
+    if not text or text[0] not in "{[":
+        return None
+    opening = text[0]
+    closing = "}" if opening == "{" else "]"
+    depth = 0
+    in_string = False
+    quote = ""
+    escape = False
+    for position, char in enumerate(text):
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == quote:
+                in_string = False
+            continue
+        if char in "'\"":
+            in_string = True
+            quote = char
+        elif char == opening:
+            depth += 1
+        elif char == closing:
+            depth -= 1
+            if depth == 0:
+                return text[:position + 1]
+    return None
+
+
+def _result_payload(out):
+    """Pull the value after the CLI's `Result:` banner.
+
+    The CLI prints the value, then chatter (genlayer-js notices, progress
+    lines), so slice from the banner to the end of the first balanced value and
+    parse that with the tolerant reader above.
+    """
+    index = out.find("Result:")
+    if index < 0:
+        return None
+    body = out[index + len("Result:"):].strip()
+    # Drop CLI chatter that precedes the value itself.
+    while body.startswith(("✔", "-", "SUCCESS", "Warning", "Deprecation")):
+        if "\n" not in body:
+            return None
+        body = body.split("\n", 1)[1].strip()
+
+    # Only the value region right after the banner may be a structure; honestly
+    # parsing a later bracketed notice such as "[genlayer-js]" would be a bug.
+    head = body.lstrip()
+    if head.startswith(("{", "[")):
+        balanced = _balanced_prefix(head)
+        if balanced is not None:
+            try:
+                return _parse_jsish(balanced)
+            except Exception:
+                pass
+
+    # scalars: skip chatter lines (genlayer-js notices, `- Calling method ...`)
+    for line in body.splitlines():
+        candidate = line.strip()
+        if not candidate:
+            continue
+        if candidate.startswith(("[", "-", "✔", "SUCCESS", "Warning", "Deprecation")):
+            continue
+        if candidate.lower() in ("true", "false"):
+            return candidate.lower() == "true"
+        if candidate.lower() == "null":
+            return None
+        if re.fullmatch(r"-?\d+", candidate):
+            return int(candidate)
+        if re.fullmatch(r"-?\d+\.\d+", candidate):
+            return float(candidate)
+        return candidate
+    return None
+
+
+def _argv(mode, contract, method, args):
+    argv = [GENLAYER, mode, contract, method]
+    if args:
+        argv += ["--args"] + [str(a) for a in args]
+    return argv
+
+
+def chain_call(contract, method, args):
+    argv = _argv("call", contract, method, args)
+    code, out = _run_cli(argv, timeout=120)
+    if code != 0 and "Result:" not in out:
+        raise ChainError(out.strip()[-600:] or "call failed")
+    return _result_payload(out)
+
+
+def chain_write(contract, method, args):
+    argv = _argv("write", contract, method, args)
+    code, out = _run_cli(argv, timeout=600, attempts=6)
+    accepted = "ACCEPTED" in out
+    undetermined = "UNDETERMINED" in out or "consensusStatus: 'UNDETERMINED'" in out
+    if not accepted and not undetermined:
+        raise ChainError(out.strip()[-600:] or "write failed")
+    return {
+        "accepted": accepted,
+        "undetermined": undetermined,
+        "consensus": "ACCEPTED" if accepted else "UNDETERMINED",
+        "raw_tail": out.strip()[-500:],
+    }
+
+
+class ChainError(RuntimeError):
+    pass
+
+
+# ------------------------------------------------------------------- storage
+
+
+@contextlib.contextmanager
+def db():
+    """Open a connection, commit on success, and always close it.
+
+    `with sqlite3.connect(...)` commits but leaves the handle open, which leaks
+    file descriptors under the threaded server and prints ResourceWarnings.
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db():
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS keys (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                hash TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                calls INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key_id TEXT,
+                endpoint TEXT,
+                status INTEGER,
+                ms INTEGER,
+                detail TEXT,
+                created_at INTEGER NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS usage_time ON usage(created_at DESC)")
+
+
+SALT = os.environ.get("TRUSTGATE_SALT", "trustgate-demo-salt")
+
+
+def hash_key(raw):
+    return hashlib.sha256((SALT + raw).encode()).hexdigest()
+
+
+def create_key(label):
+    with db() as conn:
+        active = conn.execute("SELECT COUNT(*) AS n FROM keys WHERE revoked = 0").fetchone()["n"]
+    if active >= MAX_ACTIVE_KEYS:
+        raise ValueError("too many active keys; revoke one first")
+    raw = "tg_" + secrets.token_urlsafe(24)
+    key_id = "key_" + secrets.token_hex(6)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO keys (id, label, hash, created_at) VALUES (?, ?, ?, ?)",
+            (key_id, label[:60], hash_key(raw), int(time.time())),
+        )
+    return key_id, raw
+
+
+def key_calls_today(key_id):
+    midnight = int(time.time()) // 86400 * 86400
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM usage WHERE key_id = ? AND created_at >= ? AND status < 500",
+            (key_id, midnight),
+        ).fetchone()
+    return row["n"]
+
+
+def lookup_key(raw):
+    if not raw:
+        return None
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id, label, calls, revoked FROM keys WHERE hash = ?", (hash_key(raw),)
+        ).fetchone()
+    if not row or row["revoked"]:
+        return None
+    return {"id": row["id"], "label": row["label"], "calls": row["calls"]}
+
+
+def bump_key(key_id):
+    if not key_id:
+        return
+    with db() as conn:
+        conn.execute("UPDATE keys SET calls = calls + 1 WHERE id = ?", (key_id,))
+
+
+def log_usage(key_id, endpoint, status, ms, detail=""):
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO usage (key_id, endpoint, status, ms, detail, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (key_id, endpoint, status, int(ms), detail[:300], int(time.time())),
+        )
+
+
+def recent_usage(limit=40, key_id=None):
+    with db() as conn:
+        if key_id:
+            rows = conn.execute(
+                "SELECT key_id, endpoint, status, ms, detail, created_at"
+                " FROM usage WHERE key_id = ? ORDER BY id DESC LIMIT ?",
+                (key_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT key_id, endpoint, status, ms, detail, created_at"
+                " FROM usage ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def key_list(key_id=None):
+    """One key's own record, or every record when key_id is None.
+
+    Handlers always pass the caller's id: a key must not be able to enumerate
+    the other tenants of the same deployment.
+    """
+    with db() as conn:
+        if key_id:
+            rows = conn.execute(
+                "SELECT id, label, created_at, revoked, calls FROM keys WHERE id = ?",
+                (key_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, label, created_at, revoked, calls FROM keys ORDER BY created_at DESC"
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+# --------------------------------------------------------------------- jobs
+
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+CACHE = {}
+CACHE_TTL = 45
+CACHE_LOCK = threading.Lock()
+
+
+def cache_get(name):
+    with CACHE_LOCK:
+        entry = CACHE.get(name)
+        if entry and time.time() - entry[0] < CACHE_TTL:
+            return entry[1]
+        CACHE.pop(name, None)
+        return None
+
+
+def cache_put(name, payload):
+    with CACHE_LOCK:
+        CACHE[name] = (time.time(), payload)
+
+
+def cache_drop(*names):
+    with CACHE_LOCK:
+        for name in names:
+            CACHE.pop(name, None)
+
+
+KEY_ISSUED = {}
+KEY_ISSUED_LOCK = threading.Lock()
+KEY_ISSUED_PER_IP = 3
+KEY_ISSUED_WINDOW = 3600
+
+
+def key_issue_allowed(ip):
+    """Throttle key creation per client IP.
+
+    POST /api/keys is unauthenticated by design (a developer must be able to get
+    a first key), so it is the one endpoint a stranger can hammer. A small
+    sliding window keeps the key table and the SQLite file bounded.
+    """
+    now = time.time()
+    with KEY_ISSUED_LOCK:
+        stamps = [t for t in KEY_ISSUED.get(ip, []) if now - t < KEY_ISSUED_WINDOW]
+        if len(stamps) >= KEY_ISSUED_PER_IP:
+            KEY_ISSUED[ip] = stamps
+            return False, int(KEY_ISSUED_WINDOW - (now - stamps[0]))
+        stamps.append(now)
+        KEY_ISSUED[ip] = stamps
+    return True, 0
+
+
+def new_job(kind, params):
+    job_id = uuid.uuid4().hex[:12]
+    with JOBS_LOCK:
+        if len(JOBS) > MAX_JOBS:
+            oldest = sorted(JOBS.items(), key=lambda kv: kv[1]["created"])[:50]
+            for key, _ in oldest:
+                JOBS.pop(key, None)
+        JOBS[job_id] = {
+            "id": job_id,
+            "kind": kind,
+            "params": params,
+            "state": "running",
+            "created": time.time(),
+            "started": time.time(),
+            "finished": None,
+            "result": None,
+            "error": None,
+        }
+    return job_id
+
+
+def job_update(job_id, **fields):
+    with JOBS_LOCK:
+        if job_id in JOBS:
+            JOBS[job_id].update(fields)
+
+
+def job_get(job_id):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        return dict(job) if job else None
+
+
+def run_job(job_id, fn):
+    def worker():
+        started = time.time()
+        try:
+            result = fn()
+            job_update(job_id, state="done", result=result,
+                       finished=time.time(), ms=int((time.time() - started) * 1000))
+        except Exception as exc:
+            job_update(job_id, state="error", error=str(exc)[:600],
+                       finished=time.time(), ms=int((time.time() - started) * 1000))
+        finally:
+            # keep the job around for the dashboard history
+            pass
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+# --------------------------------------------------------------- validation
+
+
+def require_text(value, field, limit):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} is required")
+    if len(value) > limit:
+        raise ValueError(f"{field} is longer than {limit} characters")
+    return value.strip()
+
+
+def slug(prefix):
+    return prefix + "-" + uuid.uuid4().hex[:10]
+
+
+# ------------------------------------------------------------ domain actions
+
+
+def do_scan(content, content_id=None):
+    """Scan one piece of untrusted text and return the on-chain verdict."""
+    content_id = content_id or slug("scan")
+    write = chain_write(SCANNER, "scan_text", [content_id, content])
+    raw = chain_call(SCANNER, "get_verdict", [content_id])
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = {"raw": raw}
+    record = raw or {}
+    verdict = chain_call(SCANNER, "is_safe", [content_id])
+    cache_drop("stats")
+    return {
+        "content_id": content_id,
+        "consensus": write["consensus"],
+        "is_safe": verdict,
+        "scan": record,
+        "explorer": f"https://explorer-studio.genlayer.com/address/{SCANNER}",
+    }
+
+
+def do_audit(agent, task, criteria, output, urls_json="[]"):
+    """Run one output audit and return the stored record."""
+    agent = agent.strip()
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", agent):
+        raise ValueError("agent must be a 0x-prefixed 40-byte address")
+    try:
+        registered = chain_call(AUDITOR, "get_agent", [agent])
+    except ChainError:
+        registered = None
+    if not registered:
+        chain_write(AUDITOR, "register", ["trustgate-demo"])
+        registered = chain_call(AUDITOR, "get_agent", [agent])
+
+    write = chain_write(AUDITOR, "submit_audit", [task, criteria, output, urls_json])
+    record = chain_call(AUDITOR, "get_last_audit", [agent])
+    if isinstance(record, str):
+        try:
+            record = json.loads(record)
+        except Exception:
+            record = {"raw": record}
+    cache_drop("stats", "agent:" + agent.lower())
+    return {
+        "agent": agent,
+        "consensus": write["consensus"],
+        "record": record,
+        "agent_state": chain_call(AUDITOR, "get_agent", [agent]),
+    }
+
+
+# ------------------------------------------------------------------- server
+
+ROUTES = {}
+
+
+def route(method, path, auth=True):
+    def decorate(fn):
+        ROUTES[(method, path)] = (fn, auth)
+        return fn
+    return decorate
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "TrustGate/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    # -- helpers ---------------------------------------------------------
+    def send_json(self, payload, status=200):
+        body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("content-type", "application/json; charset=utf-8")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        self.send_header("access-control-allow-origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_file(self, path, ctype):
+        try:
+            with open(path, "rb") as handle:
+                body = handle.read()
+        except OSError:
+            self.send_json({"error": "not found"}, 404)
+            return
+        self.send_response(200)
+        self.send_header("content-type", ctype)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        length = int(self.headers.get("content-length") or 0)
+        if length > 1_000_000:
+            raise ValueError("body too large")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise ValueError("body must be JSON")
+        if not isinstance(payload, dict):
+            raise ValueError("body must be a JSON object")
+        return payload
+
+    def key_from_request(self):
+        header = self.headers.get("x-api-key") or ""
+        if header:
+            return header.strip()
+        auth = self.headers.get("authorization") or ""
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return ""
+
+    # -- dispatch --------------------------------------------------------
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("access-control-allow-origin", "*")
+        self.send_header("access-control-allow-headers", "content-type, x-api-key, authorization")
+        self.send_header("access-control-allow-methods", "GET, POST, OPTIONS")
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    def dispatch(self, method):
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+
+        if method == "GET" and not path.startswith("/api"):
+            return self.serve_static(path)
+
+        entry = ROUTES.get((method, path))
+        if not entry and path.startswith("/api/jobs/"):
+            entry = (Handler.handle_job, True)
+        if not entry:
+            return self.send_json({"error": "no such endpoint", "path": path}, 404)
+
+        fn, auth_required = entry
+        started = time.time()
+        key = None
+        if auth_required:
+            key = lookup_key(self.key_from_request())
+            if not key:
+                log_usage(None, path, 401, 0, "bad key")
+                return self.send_json(
+                    {"error": "missing or invalid API key",
+                     "hint": "send x-api-key. POST /api/keys creates one."}, 401)
+            if key_calls_today(key["id"]) >= MAX_CALLS_PER_KEY:
+                log_usage(key["id"], path, 429, 0, "daily quota")
+                return self.send_json(
+                    {"error": "daily quota reached",
+                     "limit": MAX_CALLS_PER_KEY,
+                     "reset": "midnight UTC"}, 429)
+        try:
+            status, payload = fn(self, parsed, method, key)
+        except ValueError as exc:
+            status, payload = 400, {"error": str(exc)}
+        except ChainError as exc:
+            status, payload = 502, {"error": "chain call failed", "detail": str(exc)}
+        except Exception as exc:
+            traceback.print_exc()
+            status, payload = 500, {"error": "internal error", "detail": str(exc)[:300]}
+
+        ms = int((time.time() - started) * 1000)
+        if key:
+            bump_key(key["id"])
+        log_usage(key["id"] if key else None, path, status, ms,
+                  json.dumps(payload)[:200])
+        return self.send_json(payload, status)
+
+    def serve_static(self, path):
+        rel = "index.html" if path == "/" else path.lstrip("/")
+        safe = os.path.normpath(rel)
+        if safe.startswith("..") or os.path.isabs(safe):
+            return self.send_json({"error": "not found"}, 404)
+        full = os.path.join(STATIC, safe)
+        if not os.path.isfile(full):
+            return self.send_json({"error": "not found"}, 404)
+        ext = os.path.splitext(full)[1].lower()
+        ctype = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".ico": "image/x-icon",
+        }.get(ext, "application/octet-stream")
+        return self.send_file(full, ctype)
+
+    # -- endpoints -------------------------------------------------------
+    @route("POST", "/api/keys", auth=False)
+    def handle_create_key(self, parsed, method, key):
+        allowed, retry = key_issue_allowed(self.client_address[0])
+        if not allowed:
+            return 429, {
+                "error": "too many keys created from this address",
+                "retry_after_seconds": retry,
+                "limit": KEY_ISSUED_PER_IP,
+                "window": "1 hour",
+            }
+        body = self.read_json()
+        label = require_text(body.get("label", "anonymous"), "label", 60)
+        key_id, raw = create_key(label)
+        return 201, {
+            "id": key_id,
+            "label": label,
+            "api_key": raw,
+            "note": "store this now; it is shown once",
+            "auth": {"header": "x-api-key", "bearer": "Authorization: Bearer <key>"},
+        }
+
+    @route("GET", "/api/keys")
+    def handle_list_keys(self, parsed, method, key):
+        return 200, {"keys": key_list(key["id"])}
+
+    @route("POST", "/api/keys/revoke")
+    def handle_revoke(self, parsed, method, key):
+        body = self.read_json()
+        target = require_text(body.get("id"), "id", 40)
+        if target != key["id"]:
+            # A key may only revoke itself. Revoking someone else's key would
+            # be an authorisation bypass on a multi-tenant deployment.
+            return 403, {"error": "a key may only revoke itself", "id": target}
+        with db() as conn:
+            conn.execute("UPDATE keys SET revoked = 1 WHERE id = ?", (target,))
+        return 200, {"revoked": target}
+
+    @route("GET", "/api/health", auth=False)
+    def handle_health(self, parsed, method, key):
+        return 200, {
+            "ok": True,
+            "service": "trustgate",
+            "contracts": {"scanner": SCANNER, "auditor": AUDITOR},
+            "network": "studionet (61999)",
+            "uptime": int(time.time() - STARTED),
+        }
+
+    @route("POST", "/api/scan", auth=True)
+    def handle_scan(self, parsed, method, key):
+        body = self.read_json()
+        content = require_text(body.get("content"), "content", MAX_CONTENT)
+        content_id = body.get("content_id") or slug("scan")
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{3,64}", content_id):
+            raise ValueError("content_id must be 3-64 safe characters")
+        job_id = new_job("scan", {"content_id": content_id})
+        run_job(job_id, lambda: do_scan(content, content_id))
+        return 202, {"job_id": job_id, "poll": f"/api/jobs/{job_id}"}
+
+    @route("POST", "/api/audit", auth=True)
+    def handle_audit(self, parsed, method, key):
+        body = self.read_json()
+        agent = require_text(body.get("agent"), "agent", 64)
+        task = require_text(body.get("task"), "task", MAX_TASK)
+        criteria = require_text(body.get("criteria"), "criteria", MAX_CRITERIA)
+        output = require_text(body.get("output"), "output", MAX_OUTPUT)
+        urls = body.get("evidence_urls") or []
+        if not isinstance(urls, list):
+            raise ValueError("evidence_urls must be a list")
+        urls_json = json.dumps([str(u)[:300] for u in urls[:3]])
+        job_id = new_job("audit", {"agent": agent})
+        run_job(job_id, lambda: do_audit(agent, task, criteria, output, urls_json))
+        return 202, {"job_id": job_id, "poll": f"/api/jobs/{job_id}"}
+
+    def handle_job(self, parsed, method, key):
+        job_id = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+        job = job_get(job_id)
+        if not job:
+            return 404, {"error": "unknown job", "job_id": job_id}
+        job.pop("params", None)
+        return 200, job
+
+    @route("GET", "/api/stats", auth=False)
+    def handle_stats(self, parsed, method, key):
+        cached = cache_get("stats")
+        if cached is not None:
+            return 200, cached
+        scanner = chain_call(SCANNER, "get_stats", [])
+        auditor = chain_call(AUDITOR, "get_config", [])
+        payload = {"scanner": scanner, "auditor_config": auditor, "cached": False}
+        cache_put("stats", payload)
+        return 200, payload
+
+    @route("GET", "/api/agent", auth=False)
+    def handle_agent(self, parsed, method, key):
+        query = parse_qs(parsed.query)
+        address = (query.get("address") or [""])[0]
+        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+            raise ValueError("address query parameter must be a 0x address")
+        cache_key = "agent:" + address.lower()
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return 200, cached
+        last = chain_call(AUDITOR, "get_last_audit", [address])
+        if isinstance(last, str):
+            try:
+                last = json.loads(last)
+            except Exception:
+                last = {"raw": last}
+        payload = {
+            "agent": chain_call(AUDITOR, "get_agent", [address]),
+            "trusted_50": chain_call(AUDITOR, "is_trusted", [address, 50]),
+            "last": last,
+        }
+        cache_put(cache_key, payload)
+        return 200, payload
+
+    @route("GET", "/api/usage")
+    def handle_usage(self, parsed, method, key):
+        return 200, {
+            "account": key,
+            "recent": recent_usage(40, key["id"]),
+        }
+
+    @route("GET", "/api/code")
+    def handle_code(self, parsed, method, key):
+        """Return the contract source so the dashboard can show the real code."""
+        query = parse_qs(parsed.query)
+        which = (query.get("which") or ["scanner"])[0]
+        name = "PromptInjectionScanner.py" if which == "scanner" else "AgentOutputAuditor.py"
+        for base in (os.path.dirname(HERE), "/home/ehsan/projects/genlayer-build-week"):
+            candidate = os.path.join(base, name)
+            if os.path.isfile(candidate):
+                with open(candidate, encoding="utf-8") as handle:
+                    return 200, {"which": which, "name": name, "source": handle.read()}
+        return 404, {"error": "source not found on this host"}
+
+
+STARTED = time.time()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8099)
+    parser.add_argument("--host", default="127.0.0.1")
+    args = parser.parse_args()
+
+    os.makedirs(STATIC, exist_ok=True)
+    init_db()
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.daemon_threads = True
+    print(f"trustgate listening on http://{args.host}:{args.port}", flush=True)
+    print(f"scanner={SCANNER} auditor={AUDITOR}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("stopping", flush=True)
+
+
+if __name__ == "__main__":
+    main()
