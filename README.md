@@ -62,8 +62,9 @@ see and revoke only itself, and only read its own jobs.
 settlement and the durable usage row all use the same start timestamp, so a
 request that runs across midnight is counted once, on the day it began, and can
 never be added to a day that was already at its cap. The check-and-increment
-happens under a single lock, so concurrent callers cannot exceed the cap and a
-finished request cannot be counted twice.
+happens under a single lock, and the clock is read inside that lock, so a caller
+cannot decide admission for a day that has already ended. A day's counter is
+only discarded once no request from that day is still running.
 
 **The CLI's output is parsed defensively.** `genlayer call` prints a `Result:`
 banner, then a value, then unrelated `genlayer-js` chatter. The parser walks to
@@ -126,14 +127,16 @@ Environment overrides: `TRUSTGATE_DB`, `GENLAYER_BIN`, `SCANNER_ADDR`,
 python3 tests/test_trustgate.py
 ```
 
-46 tests, no network, no fixtures. They cover the CLI-output parser (the
+48 tests, no network, no fixtures. They cover the CLI-output parser (the
 fragile boundary, including malformed and deeply nested input), input
 validation, key hashing and revocation, per-key scoping of listings, the exact
 daily quota (no double-counting; a boundary race that admits exactly one call
-when N threads hit the last free unit; and a request that crosses midnight is
-counted on the day it started, never pushed into a day that was already full),
-the creation throttle, concurrent key creation never overshooting the cap, the
-job concurrency cap and slot release on start failure, and cache expiry.
+when N threads hit the last free unit; a request that crosses midnight is
+counted on the day it started and never pushed into a day that was already
+full; and an in-flight reservation keeps its day's bucket from being pruned and
+re-seeded as zero), the creation throttle, concurrent key creation never
+overshooting the cap, the job concurrency cap and slot release on start
+failure, and cache expiry.
 
 ## What this is not
 
