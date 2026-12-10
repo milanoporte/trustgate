@@ -362,6 +362,9 @@ def init_db():
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(usage)")}
         if "metered" not in cols:
             conn.execute("ALTER TABLE usage ADD COLUMN metered INTEGER NOT NULL DEFAULT 0")
+        # Repair rows written before `metered` was tied to a reservation: a
+        # metered row without a key cannot belong to any key's quota.
+        conn.execute("UPDATE usage SET metered = 0 WHERE metered = 1 AND key_id IS NULL")
         conn.execute("CREATE INDEX IF NOT EXISTS usage_time ON usage(created_at DESC)")
 
 
@@ -404,14 +407,8 @@ def create_key(label):
 
 
 def key_calls_today(key_id):
-    midnight = int(time.time()) // 86400 * 86400
-    with db() as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) AS n FROM usage WHERE key_id = ? AND created_at >= ?"
-            " AND metered = 1 AND status < 400",
-            (key_id, midnight),
-        ).fetchone()
-    return row["n"]
+    """Durable count of metered successful calls started today (UTC)."""
+    return _quota_seed_count(key_id, int(time.time()) // 86400)
 
 
 def lookup_key(raw):
@@ -433,12 +430,15 @@ def bump_key(key_id):
         conn.execute("UPDATE keys SET calls = calls + 1 WHERE id = ?", (key_id,))
 
 
-def log_usage(key_id, endpoint, status, ms, detail="", metered=False):
+def log_usage(key_id, endpoint, status, ms, detail="", metered=False, created_at=None):
+    # `created_at` is the request's start time when the caller has one, so a
+    # metered row lands in the same UTC day its quota was reserved against.
+    stamp = int(time.time()) if created_at is None else int(created_at)
     with db() as conn:
         conn.execute(
             "INSERT INTO usage (key_id, endpoint, status, ms, detail, metered, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (key_id, endpoint, status, int(ms), detail[:300], 1 if metered else 0, int(time.time())),
+            (key_id, endpoint, status, int(ms), detail[:300], 1 if metered else 0, stamp),
         )
 
 
@@ -514,17 +514,21 @@ def cache_drop(*names):
 
 QUOTA_LOCK = threading.Lock()
 QUOTA_USED = {}
-# QUOTA_USED is {day: {key_id: count}}. Keying by day means a request that
-# reserves before midnight and settles after it touches only the bucket of the
-# day it reserved from, never today's.
+# QUOTA_USED is {day: {key_id: count}}.
+#
+# The whole policy is: a request belongs to the UTC day it STARTED on. Its
+# reservation, its settlement and its durable usage row are all stamped with
+# that same day, so admission for a given day counts exactly the requests that
+# started that day -- no unit is ever added to a bucket that was not checked for
+# capacity, and no request is counted in two days.
 
 
 def _today():
     return int(time.time()) // 86400
 
 
-def _quota_seed(key_id, day):
-    """Seed one day's in-memory bucket for a key from durable usage rows."""
+def _quota_seed_count(key_id, day):
+    """Durable count of metered successful calls that started on `day`."""
     midnight = day * 86400
     with db() as conn:
         row = conn.execute(
@@ -532,20 +536,25 @@ def _quota_seed(key_id, day):
             " AND created_at < ? AND metered = 1 AND status < 400",
             (key_id, midnight, midnight + 86400),
         ).fetchone()
-    QUOTA_USED.setdefault(day, {})[key_id] = row["n"]
+    return row["n"]
+
+
+def _quota_seed(key_id, day):
+    """Seed one day's in-memory bucket for a key from durable usage rows."""
+    QUOTA_USED.setdefault(day, {})[key_id] = _quota_seed_count(key_id, day)
 
 
 def reserve_call(key_id):
-    """Atomically claim one unit of today's quota; return a token or None.
+    """Atomically claim one unit of the current day's quota.
 
-    The check-and-increment happens under QUOTA_LOCK against today's bucket, so
-    N parallel callers can never exceed MAX_CALLS_PER_KEY. The returned token
-    carries the day it was reserved on so settlement affects the right bucket
-    even if the request crosses midnight.
+    Returns a token ``(key_id, day, started_at)`` or ``None`` when the cap is
+    reached. The check-and-increment happens under QUOTA_LOCK against the day's
+    bucket, so N parallel callers can never exceed MAX_CALLS_PER_KEY. The token
+    pins the request to the day it started on.
     """
-    day = int(time.time()) // 86400
+    now = int(time.time())
+    day = now // 86400
     with QUOTA_LOCK:
-        # Drop buckets older than today; only today's is consulted for admission.
         for stale in [d for d in QUOTA_USED if d < day]:
             QUOTA_USED.pop(stale, None)
         bucket = QUOTA_USED.setdefault(day, {})
@@ -554,29 +563,21 @@ def reserve_call(key_id):
         if bucket[key_id] >= MAX_CALLS_PER_KEY:
             return None
         bucket[key_id] += 1
-    return (key_id, day)
+    return (key_id, day, now)
 
 
 def settle_call(token, success):
-    """Release the quota unit identified by `token` from reserve_call.
+    """Settle the unit identified by a reserve_call token.
 
-    On success the call stays counted. If it crossed midnight, the unit is moved
-    into today's bucket, because the durable usage row is written with today's
-    timestamp and today's admission decisions must see it. On failure the unit is
-    returned to the bucket of the day it was reserved from — never today's, which
-    is what made a late failure wrongly free up a today slot before.
+    On success the unit stays counted in the token's own day bucket (the durable
+    usage row is written to that same day, so the two agree). On failure the unit
+    is returned to the token's day bucket. Nothing here ever writes to a
+    different day's bucket, so a request cannot push a day above its cap.
     """
     if not token:
         return
-    key_id, day = token
+    key_id, day, _started = token
     if success:
-        today = int(time.time()) // 86400
-        with QUOTA_LOCK:
-            if today != day:
-                bucket = QUOTA_USED.setdefault(today, {})
-                if key_id not in bucket:
-                    _quota_seed(key_id, today)
-                bucket[key_id] = bucket.get(key_id, 0) + 1
         return
     with QUOTA_LOCK:
         bucket = QUOTA_USED.get(day)
@@ -878,15 +879,23 @@ class Handler(BaseHTTPRequestHandler):
 
         ms = int((time.time() - started) * 1000)
         if key:
-            # Settle the exact token returned by reserve_call: it carries the day
-            # it was reserved on, so a request crossing midnight never touches
-            # the wrong day's bucket.
+            # Settle the exact token returned by reserve_call: it pins the
+            # request to the day it started on, so neither a success nor a
+            # failure crossing midnight can touch another day's bucket.
             if quota_token is not None:
                 settle_call(quota_token, success=(status < 400))
             if status < 400:
                 bump_key(key["id"])
+        # A metered row is stamped with the request's start time, i.e. the same
+        # day the reservation was checked against. Seeding a new day from the DB
+        # therefore sees exactly the calls that were admitted for that day.
+        # `metered` follows the reservation token, not the route flag: public
+        # reads (stats, health) and key creation never reserve a quota unit and
+        # must not look metered in the ledger.
         log_usage(key["id"] if key else None, path, status, ms,
-                  json.dumps(payload)[:200], metered=quota)
+                  json.dumps(payload)[:200],
+                  metered=(quota_token is not None),
+                  created_at=(quota_token[2] if quota_token else None))
         return self.send_json(payload, status)
 
     def serve_static(self, path):
@@ -909,7 +918,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_file(full, ctype)
 
     # -- endpoints -------------------------------------------------------
-    @route("POST", "/api/keys", auth=False)
+    @route("POST", "/api/keys", auth=False, quota=False)
     def handle_create_key(self, parsed, method, key):
         allowed, retry = key_issue_allowed(self.client_address[0])
         if not allowed:
@@ -946,7 +955,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.execute("UPDATE keys SET revoked = 1 WHERE id = ?", (target,))
         return 200, {"revoked": target}
 
-    @route("GET", "/api/health", auth=False)
+    @route("GET", "/api/health", auth=False, quota=False)
     def handle_health(self, parsed, method, key):
         return 200, {
             "ok": True,
@@ -997,7 +1006,7 @@ class Handler(BaseHTTPRequestHandler):
         job.pop("owner", None)
         return 200, job
 
-    @route("GET", "/api/stats", auth=False)
+    @route("GET", "/api/stats", auth=False, quota=False)
     def handle_stats(self, parsed, method, key):
         cached = cache_get("stats")
         if cached is not None:
@@ -1008,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
         cache_put("stats", payload)
         return 200, payload
 
-    @route("GET", "/api/agent", auth=False)
+    @route("GET", "/api/agent", auth=False, quota=False)
     def handle_agent(self, parsed, method, key):
         query = parse_qs(parsed.query)
         address = (query.get("address") or [""])[0]
