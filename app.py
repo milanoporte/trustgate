@@ -61,16 +61,23 @@ MAX_CALLS_PER_KEY = 200
 
 # ---------------------------------------------------------------- chain calls
 
+# Every CLI invocation -- reads and writes alike -- talks to the chain through
+# one unlocked account. Cap the total number of concurrent CLI processes, not
+# just the job workers, or unauthenticated read endpoints become a way to fan
+# out consensus calls.
+CLI_SLOTS = threading.BoundedSemaphore(4)
+
 
 def _run_cli(argv, timeout=180, attempts=5):
     """Run the genlayer CLI, retrying only on transient network failures."""
     last = ""
     for attempt in range(attempts):
         try:
-            proc = subprocess.run(
-                argv, capture_output=True, timeout=timeout,
-                env={**os.environ, "NO_COLOR": "1", "CI": "1"},
-            )
+            with CLI_SLOTS:
+                proc = subprocess.run(
+                    argv, capture_output=True, timeout=timeout,
+                    env={**os.environ, "NO_COLOR": "1", "CI": "1"},
+                )
         except subprocess.TimeoutExpired:
             last = "cli timeout"
             time.sleep(3)
@@ -122,6 +129,11 @@ def _parse_jsish(text):
         start = position
         while position < length and text[position] not in ",:]}":
             position += 1
+        if position == start:
+            # An unexpected delimiter here (e.g. "{,}") would leave the cursor
+            # unmoved and recurse forever. Consume it so parsing always advances.
+            position += 1
+            return ""
         raw = text[start:position].strip()
         if raw in ("true", "True"):
             return True
@@ -138,8 +150,12 @@ def _parse_jsish(text):
         except Exception:
             return raw
 
-    def parse_value():
+    def parse_value(depth=0):
         nonlocal position
+        if depth > 40:
+            # Deeply nested output is not something the CLI produces; refuse it
+            # rather than risk blowing the recursion limit on hostile input.
+            raise ValueError("nesting too deep")
         skip()
         if position >= length:
             raise ValueError("unexpected end")
@@ -162,7 +178,7 @@ def _parse_jsish(text):
                 skip()
                 if position < length and text[position] == ":":
                     position += 1
-                result[key] = parse_value()
+                result[key] = parse_value(depth + 1)
                 skip()
                 if position < length and text[position] == ",":
                     position += 1
@@ -174,7 +190,7 @@ def _parse_jsish(text):
                 if position < length and text[position] == "]":
                     position += 1
                     return items
-                items.append(parse_value())
+                items.append(parse_value(depth + 1))
                 skip()
                 if position < length and text[position] == ",":
                     position += 1
@@ -186,7 +202,6 @@ def _parse_jsish(text):
 
 
 def _balanced_prefix(text):
-    """Return the balanced {...} or [...] starting at text[0], or None."""
     if not text or text[0] not in "{[":
         return None
     opening = text[0]
@@ -339,9 +354,14 @@ def init_db():
                 status INTEGER,
                 ms INTEGER,
                 detail TEXT,
+                metered INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             )
         """)
+        # Older databases predate the metered column; add it in place.
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(usage)")}
+        if "metered" not in cols:
+            conn.execute("ALTER TABLE usage ADD COLUMN metered INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS usage_time ON usage(created_at DESC)")
 
 
@@ -353,13 +373,14 @@ def hash_key(raw):
 
 
 def create_key(label):
-    with db() as conn:
-        active = conn.execute("SELECT COUNT(*) AS n FROM keys WHERE revoked = 0").fetchone()["n"]
-    if active >= MAX_ACTIVE_KEYS:
-        raise ValueError("too many active keys; revoke one first")
     raw = "tg_" + secrets.token_urlsafe(24)
     key_id = "key_" + secrets.token_hex(6)
     with db() as conn:
+        # Count and insert in one transaction: two concurrent requests must not
+        # both see the last free slot and overshoot MAX_ACTIVE_KEYS.
+        active = conn.execute("SELECT COUNT(*) AS n FROM keys WHERE revoked = 0").fetchone()["n"]
+        if active >= MAX_ACTIVE_KEYS:
+            raise ValueError("too many active keys; revoke one first")
         conn.execute(
             "INSERT INTO keys (id, label, hash, created_at) VALUES (?, ?, ?, ?)",
             (key_id, label[:60], hash_key(raw), int(time.time())),
@@ -371,7 +392,8 @@ def key_calls_today(key_id):
     midnight = int(time.time()) // 86400 * 86400
     with db() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM usage WHERE key_id = ? AND created_at >= ? AND status < 500",
+            "SELECT COUNT(*) AS n FROM usage WHERE key_id = ? AND created_at >= ?"
+            " AND metered = 1 AND status < 400",
             (key_id, midnight),
         ).fetchone()
     return row["n"]
@@ -396,12 +418,12 @@ def bump_key(key_id):
         conn.execute("UPDATE keys SET calls = calls + 1 WHERE id = ?", (key_id,))
 
 
-def log_usage(key_id, endpoint, status, ms, detail=""):
+def log_usage(key_id, endpoint, status, ms, detail="", metered=False):
     with db() as conn:
         conn.execute(
-            "INSERT INTO usage (key_id, endpoint, status, ms, detail, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (key_id, endpoint, status, int(ms), detail[:300], int(time.time())),
+            "INSERT INTO usage (key_id, endpoint, status, ms, detail, metered, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (key_id, endpoint, status, int(ms), detail[:300], 1 if metered else 0, int(time.time())),
         )
 
 
@@ -448,6 +470,12 @@ CACHE = {}
 CACHE_TTL = 45
 CACHE_LOCK = threading.Lock()
 
+# Every write spawns a thread that shells out to the CLI, and the CLI talks to
+# the chain with one unlocked account. Without a ceiling, a burst of POSTs fans
+# out into N concurrent consensus rounds and burns the shared account's quota.
+MAX_CONCURRENT_JOBS = 3
+JOB_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
+
 
 def cache_get(name):
     with CACHE_LOCK:
@@ -467,6 +495,38 @@ def cache_drop(*names):
     with CACHE_LOCK:
         for name in names:
             CACHE.pop(name, None)
+
+
+QUOTA_LOCK = threading.Lock()
+QUOTA_RESERVED = {}
+
+
+def reserve_call(key_id):
+    """Atomically claim one unit of the daily quota.
+
+    `usage` rows are only written after a handler finishes, so several requests
+    in flight at once would all read the same "under limit" count and every one
+    would proceed. A reservation is taken under a lock first so N parallel
+    callers cannot exceed the cap. The caller must `settle_call` exactly once
+    when the request ends: on success the usage row is the durable record and
+    the reservation is just released; on failure it is released too (a rejected
+    request does not consume quota).
+    """
+    with QUOTA_LOCK:
+        used = key_calls_today(key_id) + QUOTA_RESERVED.get(key_id, 0)
+        if used >= MAX_CALLS_PER_KEY:
+            return False
+        QUOTA_RESERVED[key_id] = QUOTA_RESERVED.get(key_id, 0) + 1
+    return True
+
+
+def settle_call(key_id):
+    with QUOTA_LOCK:
+        current = QUOTA_RESERVED.get(key_id, 0)
+        if current <= 1:
+            QUOTA_RESERVED.pop(key_id, None)
+        else:
+            QUOTA_RESERVED[key_id] = current - 1
 
 
 KEY_ISSUED = {}
@@ -493,16 +553,24 @@ def key_issue_allowed(ip):
     return True, 0
 
 
-def new_job(kind, params):
+def new_job(kind, params, owner=None):
     job_id = uuid.uuid4().hex[:12]
     with JOBS_LOCK:
-        if len(JOBS) > MAX_JOBS:
-            oldest = sorted(JOBS.items(), key=lambda kv: kv[1]["created"])[:50]
-            for key, _ in oldest:
-                JOBS.pop(key, None)
+        if len(JOBS) >= MAX_JOBS:
+            # Evict finished jobs only. Dropping a running job would leave the
+            # caller polling a 404 while its CLI subprocess is still working.
+            finished = [
+                (jid, job) for jid, job in JOBS.items() if job["state"] != "running"
+            ]
+            finished.sort(key=lambda item: item[1]["created"])
+            for jid, _job in finished[: max(1, len(finished) // 4)]:
+                JOBS.pop(jid, None)
+            if len(JOBS) >= MAX_JOBS:
+                raise ValueError("job queue is full, retry shortly")
         JOBS[job_id] = {
             "id": job_id,
             "kind": kind,
+            "owner": owner,
             "params": params,
             "state": "running",
             "created": time.time(),
@@ -537,10 +605,24 @@ def run_job(job_id, fn):
             job_update(job_id, state="error", error=str(exc)[:600],
                        finished=time.time(), ms=int((time.time() - started) * 1000))
         finally:
-            # keep the job around for the dashboard history
-            pass
+            JOB_SLOTS.release()
 
-    threading.Thread(target=worker, daemon=True).start()
+    if not JOB_SLOTS.acquire(blocking=False):
+        job_update(job_id, state="error",
+                   error="too many concurrent chain jobs, retry in a moment",
+                   finished=time.time())
+        return False
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception as exc:
+        # If the thread never starts, the worker's finally never runs, so the
+        # semaphore slot must be released here and the job marked terminal.
+        JOB_SLOTS.release()
+        job_update(job_id, state="error",
+                   error=f"could not start worker: {exc}"[:200],
+                   finished=time.time())
+        return False
+    return True
 
 
 # --------------------------------------------------------------- validation
@@ -617,9 +699,9 @@ def do_audit(agent, task, criteria, output, urls_json="[]"):
 ROUTES = {}
 
 
-def route(method, path, auth=True):
+def route(method, path, auth=True, quota=True):
     def decorate(fn):
-        ROUTES[(method, path)] = (fn, auth)
+        ROUTES[(method, path)] = (fn, auth, quota)
         return fn
     return decorate
 
@@ -701,11 +783,12 @@ class Handler(BaseHTTPRequestHandler):
 
         entry = ROUTES.get((method, path))
         if not entry and path.startswith("/api/jobs/"):
-            entry = (Handler.handle_job, True)
+            # Polling is cheap (no chain call) so it is not quota-metered.
+            entry = (Handler.handle_job, True, False)
         if not entry:
             return self.send_json({"error": "no such endpoint", "path": path}, 404)
 
-        fn, auth_required = entry
+        fn, auth_required, quota = entry
         started = time.time()
         key = None
         if auth_required:
@@ -715,7 +798,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(
                     {"error": "missing or invalid API key",
                      "hint": "send x-api-key. POST /api/keys creates one."}, 401)
-            if key_calls_today(key["id"]) >= MAX_CALLS_PER_KEY:
+            if quota and not reserve_call(key["id"]):
                 log_usage(key["id"], path, 429, 0, "daily quota")
                 return self.send_json(
                     {"error": "daily quota reached",
@@ -733,9 +816,14 @@ class Handler(BaseHTTPRequestHandler):
 
         ms = int((time.time() - started) * 1000)
         if key:
-            bump_key(key["id"])
+            # Only requests that took a reservation release one; polling and
+            # other unmetered reads never reserved anything.
+            if quota:
+                settle_call(key["id"])
+            if status < 400:
+                bump_key(key["id"])
         log_usage(key["id"] if key else None, path, status, ms,
-                  json.dumps(payload)[:200])
+                  json.dumps(payload)[:200], metered=quota)
         return self.send_json(payload, status)
 
     def serve_static(self, path):
@@ -779,11 +867,11 @@ class Handler(BaseHTTPRequestHandler):
             "auth": {"header": "x-api-key", "bearer": "Authorization: Bearer <key>"},
         }
 
-    @route("GET", "/api/keys")
+    @route("GET", "/api/keys", quota=False)
     def handle_list_keys(self, parsed, method, key):
         return 200, {"keys": key_list(key["id"])}
 
-    @route("POST", "/api/keys/revoke")
+    @route("POST", "/api/keys/revoke", quota=False)
     def handle_revoke(self, parsed, method, key):
         body = self.read_json()
         target = require_text(body.get("id"), "id", 40)
@@ -812,8 +900,9 @@ class Handler(BaseHTTPRequestHandler):
         content_id = body.get("content_id") or slug("scan")
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{3,64}", content_id):
             raise ValueError("content_id must be 3-64 safe characters")
-        job_id = new_job("scan", {"content_id": content_id})
-        run_job(job_id, lambda: do_scan(content, content_id))
+        job_id = new_job("scan", {"content_id": content_id}, owner=key["id"])
+        if not run_job(job_id, lambda: do_scan(content, content_id)):
+            return 503, {"job_id": job_id, "error": "busy", "poll": f"/api/jobs/{job_id}"}
         return 202, {"job_id": job_id, "poll": f"/api/jobs/{job_id}"}
 
     @route("POST", "/api/audit", auth=True)
@@ -827,8 +916,9 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(urls, list):
             raise ValueError("evidence_urls must be a list")
         urls_json = json.dumps([str(u)[:300] for u in urls[:3]])
-        job_id = new_job("audit", {"agent": agent})
-        run_job(job_id, lambda: do_audit(agent, task, criteria, output, urls_json))
+        job_id = new_job("audit", {"agent": agent}, owner=key["id"])
+        if not run_job(job_id, lambda: do_audit(agent, task, criteria, output, urls_json)):
+            return 503, {"job_id": job_id, "error": "busy", "poll": f"/api/jobs/{job_id}"}
         return 202, {"job_id": job_id, "poll": f"/api/jobs/{job_id}"}
 
     def handle_job(self, parsed, method, key):
@@ -836,7 +926,12 @@ class Handler(BaseHTTPRequestHandler):
         job = job_get(job_id)
         if not job:
             return 404, {"error": "unknown job", "job_id": job_id}
+        # A job id is unguessable, but a job is still tenant data: only the key
+        # that created it may read its result.
+        if job.get("owner") and key and job["owner"] != key["id"]:
+            return 404, {"error": "unknown job", "job_id": job_id}
         job.pop("params", None)
+        job.pop("owner", None)
         return 200, job
 
     @route("GET", "/api/stats", auth=False)
@@ -874,14 +969,14 @@ class Handler(BaseHTTPRequestHandler):
         cache_put(cache_key, payload)
         return 200, payload
 
-    @route("GET", "/api/usage")
+    @route("GET", "/api/usage", quota=False)
     def handle_usage(self, parsed, method, key):
         return 200, {
             "account": key,
             "recent": recent_usage(40, key["id"]),
         }
 
-    @route("GET", "/api/code")
+    @route("GET", "/api/code", quota=False)
     def handle_code(self, parsed, method, key):
         """Return the contract source so the dashboard can show the real code."""
         query = parse_qs(parsed.query)

@@ -37,16 +37,19 @@ These are choices, not accidents.
 service runs on a stock Python 3.10+ interpreter. `flask` and `fastapi` are not
 required and not used.
 
-**The server never holds a private key.** Every chain read and write is shelled
-out to the local `genlayer` CLI, which owns the account and its keystore. The
-API process has no signing material at all; compromising it does not leak a key.
-This is the main reason to prefer a CLI adapter over `web3`-style direct
-signing here.
+**The API process holds no key material.** Every chain read and write is
+shelled out to the local `genlayer` CLI, which owns the account and its
+keystore. The API cannot sign on its own and has no keystore to leak; it can
+only *ask* the CLI to act. This is the main reason to prefer a CLI adapter over
+`web3`-style in-process signing here: the signing key never enters this process.
 
 **Writes are asynchronous.** `POST /api/scan` and `POST /api/audit` return
 `202` with a job id immediately. The caller polls `GET /api/jobs/<id>` until
 `state` is `done` or `error`. A synchronous design would time out at every
-proxy in the path.
+proxy in the path. At most three chain jobs run at once and at most four CLI
+processes run at once (the CLI shares one unlocked account); a burst beyond
+that gets `503 busy` instead of a fan-out of concurrent consensus rounds. A job
+can be read only by the key that created it.
 
 **Reads are public, writes are keyed.** `GET /api/stats`, `GET /api/agent` and
 `GET /api/health` need no key, so a reviewer can inspect live chain state with
@@ -115,9 +118,12 @@ Environment overrides: `TRUSTGATE_DB`, `GENLAYER_BIN`, `SCANNER_ADDR`,
 python3 tests/test_trustgate.py
 ```
 
-24 tests, no network, no fixtures. They cover the CLI-output parser (the
-fragile boundary), input validation, key hashing and revocation, the daily
-quota, per-key scoping of listings, the creation throttle, and cache expiry.
+37 tests, no network, no fixtures. They cover the CLI-output parser (the
+fragile boundary, including malformed and deeply nested input), input
+validation, key hashing and revocation, per-key scoping of listings, the exact
+daily quota (no double-counting, no over-admission under concurrency), the
+creation throttle, the job concurrency cap and slot release on start failure,
+and cache expiry.
 
 ## What this is not
 
@@ -128,9 +134,11 @@ quota, per-key scoping of listings, the creation throttle, and cache expiry.
   good as the validators. The auditor's honest-judge edge case is documented in
   that repo: two reasonable judges can land on opposite sides of the pass line,
   and the contract reports `UNDETERMINED` rather than guessing.
-- **Not hardened for hostile traffic.** There is no rate limiter at the HTTP
-  layer, no TLS, and no request queue depth limit. It is a reference adapter for
-  a testnet, and the code says so.
+- **Not hardened for hostile traffic.** There is no TLS and no HTTP-layer rate
+  limiter. The in-process guards (per-IP key creation, per-key daily quota,
+  three concurrent chain jobs) bound resource use, but they reset on restart and
+  a determined caller with many IPs can still spend the shared account's quota.
+  It is a reference adapter for a testnet, and the code says so.
 
 ## Related
 

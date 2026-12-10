@@ -210,6 +210,18 @@ function maskKey(raw) {
   return raw.slice(0, 8) + "…" + raw.slice(-4);
 }
 
+// Chain output and CLI errors are attacker-influenced text (a scanned payload
+// can contain markup). Nothing from the API may be interpolated into innerHTML
+// without going through esc().
+function esc(value) {
+  return String(value == null ? "" : value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function getKey() { return localStorage.getItem(KEY_STORE) || ""; }
 function setKey(value) { localStorage.setItem(KEY_STORE, value); }
 
@@ -234,16 +246,17 @@ document.querySelectorAll('[role="tab"]').forEach((tab) => {
 });
 
 function pill(text) {
-  const cls = /^(safe|pass|accepted|true)$/i.test(text) ? "ok"
-    : /^(malicious|fail|rejected)$/i.test(text) ? "bad"
-    : /suspicious/i.test(text) ? "warn" : "muted";
-  return `<span class="pill ${cls}">${text}</span>`;
+  const raw = String(text == null ? "" : text);
+  const cls = /^(safe|pass|accepted|true)$/i.test(raw) ? "ok"
+    : /^(malicious|fail|rejected)$/i.test(raw) ? "bad"
+    : /suspicious/i.test(raw) ? "warn" : "muted";
+  return `<span class="pill ${cls}">${esc(raw)}</span>`;
 }
 
 function showError(body) {
   $("result").innerHTML = `<div class="card" style="border-color:#f3c9c6;background:#fdf7f6">
     <div class="pill bad">request failed</div>
-    <pre>${JSON.stringify(body, null, 2)}</pre></div>`;
+    <pre>${esc(JSON.stringify(body, null, 2))}</pre></div>`;
 }
 
 async function poll(jobId) {
@@ -271,14 +284,14 @@ function renderScan(job) {
         ${pill(r.consensus)}
       </div>
       <dl class="kv">
-        <dt>content id</dt><dd><code>${r.content_id || ""}</code></dd>
-        <dt>categories</dt><dd>${(scan.categories || []).join(", ") || "none"}</dd>
-        <dt>evidence</dt><dd>${scan.evidence_quote || "—"}</dd>
-        <dt>reason</dt><dd>${scan.summary || "—"}</dd>
-        <dt>prescreen</dt><dd><code>${JSON.stringify(scan.prescreen || {})}</code></dd>
-        <dt>latency</dt><dd>${job.ms} ms</dd>
+        <dt>content id</dt><dd><code>${esc(r.content_id)}</code></dd>
+        <dt>categories</dt><dd>${esc((scan.categories || []).join(", ")) || "none"}</dd>
+        <dt>evidence</dt><dd>${esc(scan.evidence_quote) || "—"}</dd>
+        <dt>reason</dt><dd>${esc(scan.summary) || "—"}</dd>
+        <dt>prescreen</dt><dd><code>${esc(JSON.stringify(scan.prescreen || {}))}</code></dd>
+        <dt>latency</dt><dd>${esc(job.ms)} ms</dd>
       </dl>
-      <pre>${JSON.stringify(r, null, 2)}</pre>
+      <pre>${esc(JSON.stringify(r, null, 2))}</pre>
     </div>`;
 }
 
@@ -293,13 +306,13 @@ function renderAudit(job) {
         ${pill(r.consensus)}
       </div>
       <dl class="kv">
-        <dt>reputation</dt><dd>${rec.reputation_before ?? "–"} → ${rec.reputation_after ?? "–"}</dd>
-        <dt>criteria</dt><dd>${(rec.criteria || []).map((c) => `${c.met ? "✓" : "✗"} ${c.criterion}`).join("<br>") || "—"}</dd>
-        <dt>red flags</dt><dd>${(rec.red_flags || []).join(", ") || "none"}</dd>
-        <dt>summary</dt><dd>${rec.summary || "—"}</dd>
-        <dt>latency</dt><dd>${job.ms} ms</dd>
+        <dt>reputation</dt><dd>${esc(rec.reputation_before ?? "–")} → ${esc(rec.reputation_after ?? "–")}</dd>
+        <dt>criteria</dt><dd>${(rec.criteria || []).map((c) => `${c.met ? "✓" : "✗"} ${esc(c.criterion)}`).join("<br>") || "—"}</dd>
+        <dt>red flags</dt><dd>${esc((rec.red_flags || []).join(", ")) || "none"}</dd>
+        <dt>summary</dt><dd>${esc(rec.summary) || "—"}</dd>
+        <dt>latency</dt><dd>${esc(job.ms)} ms</dd>
       </dl>
-      <pre>${JSON.stringify(r, null, 2)}</pre>
+      <pre>${esc(JSON.stringify(r, null, 2))}</pre>
     </div>`;
 }
 
@@ -367,9 +380,9 @@ async function loadLog() {
   if (status !== 200) return;
   const rows = (body.recent || []).slice(0, 14);
   $("log").innerHTML = rows.map((r) => `
-    <div><span class="ep">${r.endpoint}</span>
-      <span class="pill ${r.status < 300 ? "ok" : r.status < 500 ? "warn" : "bad"}">${r.status}</span>
-      <span class="ms">${r.ms} ms</span></div>`).join("") || `<div class="note">no calls yet</div>`;
+    <div><span class="ep">${esc(r.endpoint)}</span>
+      <span class="pill ${r.status < 300 ? "ok" : r.status < 500 ? "warn" : "bad"}">${esc(r.status)}</span>
+      <span class="ms">${esc(r.ms)} ms</span></div>`).join("") || `<div class="note">no calls yet</div>`;
 }
 
 async function loadStats() {
@@ -384,8 +397,8 @@ async function loadStats() {
   cells[1].textContent = s.safe ?? "–";
   cells[2].textContent = s.malicious ?? "–";
   const cfg = body.auditor_config || {};
-  $("stats-note").innerHTML = `auditor min_pass_score <code>${cfg.min_pass_score ?? "–"}</code>
-    · tolerance <code>15</code> · owner <code>${(cfg.owner || "").slice(0, 10)}…</code>`;
+  $("stats-note").innerHTML = `auditor min_pass_score <code>${esc(cfg.min_pass_score ?? "–")}</code>
+    · tolerance <code>15</code> · owner <code>${esc((cfg.owner || "").slice(0, 10))}…</code>`;
 }
 
 async function boot() {

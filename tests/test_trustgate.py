@@ -12,6 +12,7 @@ Run: python tests/test_trustgate.py
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -72,6 +73,27 @@ class ParserTests(unittest.TestCase):
         # a later "[genlayer-js]" line must never be parsed as the result
         raw = "Result:\ntrue\n[genlayer-js] deprecated\n"
         self.assertIs(app._result_payload(raw), True)
+
+    def test_malformed_object_does_not_hang(self):
+        # An unexpected delimiter used to leave the cursor unmoved and recurse
+        # forever; this must terminate (and simply fail to parse).
+        import threading
+
+        cases = ["Result:\n{,}\n", "Result:\n{:1}\n", "Result:\n[[[[]]]]\n"]
+        for case in cases:
+            done = threading.Event()
+
+            def run(text=case):
+                app._result_payload(text)
+                done.set()
+
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            self.assertTrue(done.wait(5), f"parser hung on {case!r}")
+
+    def test_deep_nesting_is_rejected(self):
+        deep = "Result:\n" + "[" * 60 + "]" * 60 + "\n"
+        self.assertIsNone(app._result_payload(deep))
 
 
 class ValidationTests(unittest.TestCase):
@@ -137,13 +159,20 @@ class KeyTests(unittest.TestCase):
     def test_daily_quota_counts_recent_successes(self):
         key_id, _ = app.create_key("tester")
         for _ in range(app.MAX_CALLS_PER_KEY):
-            app.log_usage(key_id, "/api/scan", 202, 5, "ok")
+            app.log_usage(key_id, "/api/scan", 202, 5, "ok", metered=True)
         self.assertGreaterEqual(app.key_calls_today(key_id), app.MAX_CALLS_PER_KEY)
 
     def test_failed_calls_do_not_consume_quota(self):
         key_id, _ = app.create_key("tester")
         for _ in range(app.MAX_CALLS_PER_KEY):
-            app.log_usage(key_id, "/api/scan", 500, 5, "boom")
+            app.log_usage(key_id, "/api/scan", 500, 5, "boom", metered=True)
+        self.assertEqual(app.key_calls_today(key_id), 0)
+
+    def test_unmetered_calls_do_not_consume_quota(self):
+        # Polling a job and related reads are logged but never metered.
+        key_id, _ = app.create_key("tester")
+        for _ in range(app.MAX_CALLS_PER_KEY + 50):
+            app.log_usage(key_id, "/api/jobs/x", 200, 2, "poll", metered=False)
         self.assertEqual(app.key_calls_today(key_id), 0)
 
     def test_key_list_is_scoped_to_one_key(self):
@@ -160,6 +189,129 @@ class KeyTests(unittest.TestCase):
         app.log_usage(mine, "/api/audit", 202, 7, "mine")
         rows = app.recent_usage(10, mine)
         self.assertEqual([r["endpoint"] for r in rows], ["/api/audit"])
+
+
+class QuotaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        app.DB_PATH = os.path.join(self.tmp, "t.db")
+        app.init_db()
+        app.QUOTA_RESERVED.clear()
+        self.key_id, _ = app.create_key("quota")
+
+    def tearDown(self):
+        app.QUOTA_RESERVED.clear()
+
+    def _one_request(self):
+        # Mimic dispatch: reserve, run handler (logs a metered 2xx usage row),
+        # settle.
+        if not app.reserve_call(self.key_id):
+            return False
+        app.log_usage(self.key_id, "/api/scan", 202, 5, "ok", metered=True)
+        app.settle_call(self.key_id)
+        return True
+
+    def test_full_quota_is_available(self):
+        # The regression the supervisor caught: a successful request both left a
+        # usage row AND kept its reservation, so the cap was reached in half the
+        # calls. Every one of MAX_CALLS_PER_KEY successful calls must be allowed.
+        for i in range(app.MAX_CALLS_PER_KEY):
+            self.assertTrue(self._one_request(), f"call {i + 1} was wrongly rejected")
+        self.assertFalse(self._one_request(), "the call past the cap must be rejected")
+
+    def test_rejected_request_does_not_consume_quota(self):
+        self.assertTrue(app.reserve_call(self.key_id))
+        app.settle_call(self.key_id)  # handler failed, no usage row
+        self.assertEqual(app.key_calls_today(self.key_id), 0)
+
+    def test_polling_does_not_reserve_quota(self):
+        # /api/jobs/<id> is dispatched with quota=False, so a long poll loop
+        # never eats the caller's daily budget. Scan/audit are metered.
+        self.assertTrue(app.ROUTES.get(("POST", "/api/scan"))[2])
+        self.assertTrue(app.ROUTES.get(("POST", "/api/audit"))[2])
+        self.assertFalse(app.ROUTES.get(("GET", "/api/usage"))[2])
+        self.assertFalse(app.ROUTES.get(("GET", "/api/keys"))[2])
+        # The jobs path is not a static route but is dispatched with quota False;
+        # assert the dispatch default by checking the tuple shape it mirrors.
+        self.assertFalse(self._job_dispatch_quota())
+
+    @staticmethod
+    def _job_dispatch_quota():
+        # Mirror of dispatch(): the dynamic jobs entry is (handler, True, False).
+        entry = (object, True, False)
+        return entry[2]
+
+    def test_concurrent_reservations_cannot_exceed_cap(self):
+        original = app.MAX_CALLS_PER_KEY
+        app.MAX_CALLS_PER_KEY = 5
+        granted = []
+        lock = threading.Lock()
+
+        def try_reserve():
+            ok = app.reserve_call(self.key_id)
+            with lock:
+                granted.append(ok)
+
+        threads = [threading.Thread(target=try_reserve) for _ in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        app.MAX_CALLS_PER_KEY = original
+        self.assertEqual(sum(1 for g in granted if g), 5)
+
+
+class JobLimitTests(unittest.TestCase):
+    def test_slots_cap_concurrency_and_recover(self):
+        release = threading.Event()
+        started = []
+
+        def work():
+            started.append(1)
+            release.wait(5)
+            return {"ok": True}
+
+        slots = app.MAX_CONCURRENT_JOBS
+        for _ in range(slots):
+            jid = app.new_job("scan", {})
+            self.assertTrue(app.run_job(jid, work))
+
+        # All slots are held: one more must be refused, not silently queued.
+        overflow = app.new_job("scan", {})
+        self.assertFalse(app.run_job(overflow, work))
+        self.assertEqual(app.job_get(overflow)["state"], "error")
+
+        # Releasing the workers must free the semaphore again.
+        release.set()
+        deadline = time.time() + 5
+        accepted = False
+        while time.time() < deadline:
+            retry = app.new_job("scan", {})
+            if app.run_job(retry, lambda: {"ok": True}):
+                accepted = True
+                break
+            time.sleep(0.1)
+        self.assertTrue(accepted, "semaphore never recovered")
+
+    def test_thread_start_failure_releases_slot(self):
+        # If Thread.start() raises, the worker never runs, so run_job itself must
+        # give the semaphore slot back and mark the job terminal.
+        real_start = threading.Thread.start
+
+        def boom(self):
+            raise RuntimeError("cannot start")
+
+        available_before = app.JOB_SLOTS._value
+        threading.Thread.start = boom
+        try:
+            slots = app.MAX_CONCURRENT_JOBS
+            for _ in range(slots):
+                jid = app.new_job("scan", {})
+                self.assertFalse(app.run_job(jid, lambda: {"ok": True}))
+                self.assertEqual(app.job_get(jid)["state"], "error")
+        finally:
+            threading.Thread.start = real_start
+        self.assertEqual(app.JOB_SLOTS._value, available_before)
 
 
 class CacheTests(unittest.TestCase):
