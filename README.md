@@ -58,6 +58,13 @@ somehow) but throttled per client IP; each key has a daily cap that counts only
 metered chain writes — polling a job or reading state never spends it. A key can
 see and revoke only itself, and only read its own jobs.
 
+**Quota is one counter, pinned to the day the request started.** Admission,
+settlement and the durable usage row all use the same start timestamp, so a
+request that runs across midnight is counted once, on the day it began, and can
+never be added to a day that was already at its cap. The check-and-increment
+happens under a single lock, so concurrent callers cannot exceed the cap and a
+finished request cannot be counted twice.
+
 **The CLI's output is parsed defensively.** `genlayer call` prints a `Result:`
 banner, then a value, then unrelated `genlayer-js` chatter. The parser walks to
 the first balanced structure after the banner and reads it with a tolerant
@@ -119,14 +126,14 @@ Environment overrides: `TRUSTGATE_DB`, `GENLAYER_BIN`, `SCANNER_ADDR`,
 python3 tests/test_trustgate.py
 ```
 
-44 tests, no network, no fixtures. They cover the CLI-output parser (the
+46 tests, no network, no fixtures. They cover the CLI-output parser (the
 fragile boundary, including malformed and deeply nested input), input
 validation, key hashing and revocation, per-key scoping of listings, the exact
 daily quota (no double-counting; a boundary race that admits exactly one call
-when N threads hit the last free unit; and midnight cross-over in both
-directions), the creation throttle, concurrent key creation never overshooting
-the cap, the job concurrency cap and slot release on start failure, and cache
-expiry.
+when N threads hit the last free unit; and a request that crosses midnight is
+counted on the day it started, never pushed into a day that was already full),
+the creation throttle, concurrent key creation never overshooting the cap, the
+job concurrency cap and slot release on start failure, and cache expiry.
 
 ## What this is not
 
