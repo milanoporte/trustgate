@@ -197,10 +197,12 @@ class QuotaTests(unittest.TestCase):
         app.DB_PATH = os.path.join(self.tmp, "t.db")
         app.init_db()
         app.QUOTA_USED.clear()
+        app.QUOTA_INFLIGHT.clear()
         self.key_id, _ = app.create_key("quota")
 
     def tearDown(self):
         app.QUOTA_USED.clear()
+        app.QUOTA_INFLIGHT.clear()
 
     def _one_request(self, status=202, day=None):
         # Mirror the real dispatch ordering exactly: reserve -> handler ->
@@ -335,6 +337,49 @@ class QuotaTests(unittest.TestCase):
                              "the unit stays counted on the day it started")
         finally:
             app.MAX_CALLS_PER_KEY = original
+
+    def test_inflight_reservation_survives_day_prune(self):
+        # The race the supervisor found: pruning yesterday's bucket while a
+        # reservation from yesterday is still running re-seeds that day from the
+        # DB as zero and admits a second request past the cap. A bucket with an
+        # in-flight reservation must not be pruned.
+        today = app._today()
+        yesterday = today - 1
+        app.QUOTA_USED.clear()
+        app.QUOTA_INFLIGHT.clear()
+        app.QUOTA_USED[yesterday] = {self.key_id: 1}
+        app.QUOTA_INFLIGHT[yesterday] = 1          # one request still running
+        with app.QUOTA_LOCK:
+            app._quota_prune(today)
+        self.assertIn(yesterday, app.QUOTA_USED,
+                      "a bucket with an in-flight reservation must survive the prune")
+        self.assertEqual(app.QUOTA_USED[yesterday][self.key_id], 1)
+        # Once it settles, the bucket may go.
+        app.settle_call((self.key_id, yesterday, yesterday * 86400 + 60), success=True)
+        with app.QUOTA_LOCK:
+            app._quota_prune(today)
+        self.assertNotIn(yesterday, app.QUOTA_USED)
+
+    def test_prune_keeps_the_clock_inside_the_lock(self):
+        # reserve_call must read the clock under QUOTA_LOCK; otherwise a caller
+        # can decide admission for a day that has already ended.
+        original_time = app.time.time
+        calls = []
+
+        def spy():
+            # If the clock is read outside the lock, the lock is not held here.
+            calls.append(app.QUOTA_LOCK.locked())
+            return original_time()
+
+        app.time.time = spy
+        try:
+            app.QUOTA_USED.clear()
+            app.QUOTA_INFLIGHT.clear()
+            app.reserve_call(self.key_id)
+        finally:
+            app.time.time = original_time
+        self.assertTrue(calls, "reserve_call must read the clock")
+        self.assertTrue(all(calls), "the clock must be read while QUOTA_LOCK is held")
 
     def test_durable_row_lands_on_the_day_the_request_started(self):
         # Reserve + settle + log with the token's start time: a request that

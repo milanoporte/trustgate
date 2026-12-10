@@ -521,6 +521,18 @@ QUOTA_USED = {}
 # that same day, so admission for a given day counts exactly the requests that
 # started that day -- no unit is ever added to a bucket that was not checked for
 # capacity, and no request is counted in two days.
+#
+# The clock is read *inside* QUOTA_LOCK: reading it before the lock would let a
+# caller decide admission for a day that is already over, or prune a bucket that
+# another request is still using.
+#
+# QUOTA_INFLIGHT[day] counts reservations taken for that day and not yet
+# settled. A day bucket is only pruned when its in-flight count is zero, so a
+# request that started before midnight keeps its unit counted even after the
+# date changes; otherwise a late prune could re-seed the day from the DB as zero
+# and admit a second request past the cap.
+
+QUOTA_INFLIGHT = {}
 
 
 def _today():
@@ -544,6 +556,14 @@ def _quota_seed(key_id, day):
     QUOTA_USED.setdefault(day, {})[key_id] = _quota_seed_count(key_id, day)
 
 
+def _quota_prune(today):
+    """Drop buckets of past days that no in-flight request still needs."""
+    for day in [d for d in QUOTA_USED if d < today]:
+        if QUOTA_INFLIGHT.get(day, 0) == 0:
+            QUOTA_USED.pop(day, None)
+            QUOTA_INFLIGHT.pop(day, None)
+
+
 def reserve_call(key_id):
     """Atomically claim one unit of the current day's quota.
 
@@ -552,17 +572,19 @@ def reserve_call(key_id):
     bucket, so N parallel callers can never exceed MAX_CALLS_PER_KEY. The token
     pins the request to the day it started on.
     """
-    now = int(time.time())
-    day = now // 86400
     with QUOTA_LOCK:
-        for stale in [d for d in QUOTA_USED if d < day]:
-            QUOTA_USED.pop(stale, None)
+        # Read the clock inside the lock: the day the admission decision is made
+        # for must be the day that is current at decision time.
+        now = int(time.time())
+        day = now // 86400
+        _quota_prune(day)
         bucket = QUOTA_USED.setdefault(day, {})
         if key_id not in bucket:
             _quota_seed(key_id, day)
         if bucket[key_id] >= MAX_CALLS_PER_KEY:
             return None
         bucket[key_id] += 1
+        QUOTA_INFLIGHT[day] = QUOTA_INFLIGHT.get(day, 0) + 1
     return (key_id, day, now)
 
 
@@ -577,9 +599,16 @@ def settle_call(token, success):
     if not token:
         return
     key_id, day, _started = token
-    if success:
-        return
     with QUOTA_LOCK:
+        inflight = QUOTA_INFLIGHT.get(day, 0)
+        if inflight <= 1:
+            QUOTA_INFLIGHT.pop(day, None)
+        else:
+            QUOTA_INFLIGHT[day] = inflight - 1
+        if success:
+            # The unit is already counted; the caller now writes the durable row
+            # for the same day, so a later seed of that day agrees with it.
+            return
         bucket = QUOTA_USED.get(day)
         if not bucket or key_id not in bucket:
             return
@@ -1065,6 +1094,16 @@ class Handler(BaseHTTPRequestHandler):
 STARTED = time.time()
 
 
+class Server(ThreadingHTTPServer):
+    # Default listen backlog is 5; a burst of clients then gets a connection
+    # reset instead of a response (seen with 30 parallel scans). The value must
+    # be set on the class, because BaseServer.server_activate() calls listen()
+    # during __init__, before any assignment on the instance could take effect.
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8099)
@@ -1073,8 +1112,7 @@ def main():
 
     os.makedirs(STATIC, exist_ok=True)
     init_db()
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.daemon_threads = True
+    server = Server((args.host, args.port), Handler)
     print(f"trustgate listening on http://{args.host}:{args.port}", flush=True)
     print(f"scanner={SCANNER} auditor={AUDITOR}", flush=True)
     try:
