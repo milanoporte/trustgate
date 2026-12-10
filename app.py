@@ -513,66 +513,79 @@ def cache_drop(*names):
 
 
 QUOTA_LOCK = threading.Lock()
-QUOTA_DAY = None
 QUOTA_USED = {}
+# QUOTA_USED is {day: {key_id: count}}. Keying by day means a request that
+# reserves before midnight and settles after it touches only the bucket of the
+# day it reserved from, never today's.
+
+
+def _today():
+    return int(time.time()) // 86400
 
 
 def _quota_seed(key_id, day):
-    """Seed the in-memory meter from durable usage rows, once per UTC day.
-
-    The authoritative count for a key is the number of metered successful calls
-    recorded today. We read that from the DB once, then keep a single in-memory
-    counter that dispatch increments. Keeping *one* source under *one* lock
-    removes the window where a settling reservation and a fresh reservation
-    could both read the same total.
-    """
+    """Seed one day's in-memory bucket for a key from durable usage rows."""
     midnight = day * 86400
     with db() as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM usage WHERE key_id = ? AND created_at >= ?"
-            " AND metered = 1 AND status < 400",
-            (key_id, midnight),
+            " AND created_at < ? AND metered = 1 AND status < 400",
+            (key_id, midnight, midnight + 86400),
         ).fetchone()
-    QUOTA_USED[key_id] = row["n"]
+    QUOTA_USED.setdefault(day, {})[key_id] = row["n"]
 
 
 def reserve_call(key_id):
-    """Atomically claim one unit of the daily quota.
+    """Atomically claim one unit of today's quota; return a token or None.
 
-    The whole check-and-increment happens under QUOTA_LOCK against a single
-    counter that starts from the durable count, so N parallel callers can never
-    exceed MAX_CALLS_PER_KEY and a finished request cannot both leave a usage
-    row and be re-counted from a stale reservation.
+    The check-and-increment happens under QUOTA_LOCK against today's bucket, so
+    N parallel callers can never exceed MAX_CALLS_PER_KEY. The returned token
+    carries the day it was reserved on so settlement affects the right bucket
+    even if the request crosses midnight.
     """
-    global QUOTA_DAY
+    day = int(time.time()) // 86400
     with QUOTA_LOCK:
-        day = int(time.time()) // 86400
-        if QUOTA_DAY != day:
-            QUOTA_DAY = day
-            QUOTA_USED.clear()
-        if key_id not in QUOTA_USED:
+        # Drop buckets older than today; only today's is consulted for admission.
+        for stale in [d for d in QUOTA_USED if d < day]:
+            QUOTA_USED.pop(stale, None)
+        bucket = QUOTA_USED.setdefault(day, {})
+        if key_id not in bucket:
             _quota_seed(key_id, day)
-        if QUOTA_USED[key_id] >= MAX_CALLS_PER_KEY:
-            return False
-        QUOTA_USED[key_id] += 1
-    return True
+        if bucket[key_id] >= MAX_CALLS_PER_KEY:
+            return None
+        bucket[key_id] += 1
+    return (key_id, day)
 
 
-def settle_call(key_id, success):
-    """Release the quota unit taken by reserve_call.
+def settle_call(token, success):
+    """Release the quota unit identified by `token` from reserve_call.
 
-    On success the call stays counted (the in-memory meter already holds it and a
-    durable usage row is written by the caller). On failure the unit is returned,
-    because a rejected request must not consume quota.
+    On success the call stays counted. If it crossed midnight, the unit is moved
+    into today's bucket, because the durable usage row is written with today's
+    timestamp and today's admission decisions must see it. On failure the unit is
+    returned to the bucket of the day it was reserved from — never today's, which
+    is what made a late failure wrongly free up a today slot before.
     """
+    if not token:
+        return
+    key_id, day = token
     if success:
+        today = int(time.time()) // 86400
+        with QUOTA_LOCK:
+            if today != day:
+                bucket = QUOTA_USED.setdefault(today, {})
+                if key_id not in bucket:
+                    _quota_seed(key_id, today)
+                bucket[key_id] = bucket.get(key_id, 0) + 1
         return
     with QUOTA_LOCK:
-        current = QUOTA_USED.get(key_id, 0)
-        if current <= 1:
-            QUOTA_USED.pop(key_id, None)
+        bucket = QUOTA_USED.get(day)
+        if not bucket or key_id not in bucket:
+            return
+        if bucket[key_id] <= 1:
+            bucket.pop(key_id, None)
         else:
-            QUOTA_USED[key_id] = current - 1
+            bucket[key_id] -= 1
 
 
 KEY_ISSUED = {}
@@ -837,6 +850,7 @@ class Handler(BaseHTTPRequestHandler):
         fn, auth_required, quota = entry
         started = time.time()
         key = None
+        quota_token = None
         if auth_required:
             key = lookup_key(self.key_from_request())
             if not key:
@@ -844,12 +858,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(
                     {"error": "missing or invalid API key",
                      "hint": "send x-api-key. POST /api/keys creates one."}, 401)
-            if quota and not reserve_call(key["id"]):
-                log_usage(key["id"], path, 429, 0, "daily quota")
-                return self.send_json(
-                    {"error": "daily quota reached",
-                     "limit": MAX_CALLS_PER_KEY,
-                     "reset": "midnight UTC"}, 429)
+            if quota:
+                quota_token = reserve_call(key["id"])
+                if quota_token is None:
+                    log_usage(key["id"], path, 429, 0, "daily quota")
+                    return self.send_json(
+                        {"error": "daily quota reached",
+                         "limit": MAX_CALLS_PER_KEY,
+                         "reset": "midnight UTC"}, 429)
         try:
             status, payload = fn(self, parsed, method, key)
         except ValueError as exc:
@@ -862,11 +878,11 @@ class Handler(BaseHTTPRequestHandler):
 
         ms = int((time.time() - started) * 1000)
         if key:
-            # The quota unit is held in one in-memory counter under one lock.
-            # A successful metered call keeps its unit (a durable usage row is
-            # written below for reseeding); a failed or unmetered one returns it.
-            if quota:
-                settle_call(key["id"], success=(status < 400))
+            # Settle the exact token returned by reserve_call: it carries the day
+            # it was reserved on, so a request crossing midnight never touches
+            # the wrong day's bucket.
+            if quota_token is not None:
+                settle_call(quota_token, success=(status < 400))
             if status < 400:
                 bump_key(key["id"])
         log_usage(key["id"] if key else None, path, status, ms,

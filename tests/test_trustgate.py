@@ -197,46 +197,41 @@ class QuotaTests(unittest.TestCase):
         app.DB_PATH = os.path.join(self.tmp, "t.db")
         app.init_db()
         app.QUOTA_USED.clear()
-        app.QUOTA_DAY = None
         self.key_id, _ = app.create_key("quota")
 
     def tearDown(self):
         app.QUOTA_USED.clear()
-        app.QUOTA_DAY = None
 
-    def _one_request(self, status=202):
-        # Mimic the real dispatch ordering exactly: reserve -> handler -> settle
-        # (with success flag) -> log the metered usage row.
-        if not app.reserve_call(self.key_id):
+    def _one_request(self, status=202, day=None):
+        # Mirror the real dispatch ordering: reserve -> handler -> settle(success)
+        # -> log metered usage. `day` lets a test place the reservation on a
+        # specific UTC day (used by the midnight-rollover test).
+        token = app.reserve_call(self.key_id)
+        if token is None:
             return False
+        if day is not None:
+            token = (self.key_id, day)
         ok = status < 400
-        app.settle_call(self.key_id, success=ok)
+        app.settle_call(token, success=ok)
         app.log_usage(self.key_id, "/api/scan", status, 5, "ok", metered=True)
         return True
 
     def test_full_quota_is_available(self):
-        # Every one of MAX_CALLS_PER_KEY successful calls must be allowed: the
-        # meter is one counter, not a reservation plus a count that double-counts.
         for i in range(app.MAX_CALLS_PER_KEY):
             self.assertTrue(self._one_request(), f"call {i + 1} was wrongly rejected")
         self.assertFalse(self._one_request(), "the call past the cap must be rejected")
 
     def test_rejected_request_does_not_consume_quota(self):
-        self.assertTrue(app.reserve_call(self.key_id))
-        app.settle_call(self.key_id, success=False)
-        self.assertEqual(app.QUOTA_USED.get(self.key_id, 0), 0)
+        token = app.reserve_call(self.key_id)
+        app.settle_call(token, success=False)
+        self.assertEqual(app.QUOTA_USED.get(app._today(), {}).get(self.key_id, 0), 0)
 
     def test_failed_usage_row_does_not_count(self):
-        # A 4xx/5xx handler that still logs a metered row must not count toward
-        # the cap: key_calls_today filters status < 400.
         app.log_usage(self.key_id, "/api/scan", 500, 5, "boom", metered=True)
         app.log_usage(self.key_id, "/api/scan", 400, 5, "bad", metered=True)
         self.assertEqual(app.key_calls_today(self.key_id), 0)
 
     def test_rejection_boundary_concurrent_real_path(self):
-        # Exactly at the boundary: with MAX-1 used, N threads racing the real
-        # reserve path must admit exactly ONE, never two (the double-count window
-        # the supervisor found). Uses the real reserve/settle/log ordering.
         original = app.MAX_CALLS_PER_KEY
         app.MAX_CALLS_PER_KEY = 10
         try:
@@ -274,7 +269,7 @@ class QuotaTests(unittest.TestCase):
         lock = threading.Lock()
 
         def try_reserve():
-            ok = app.reserve_call(self.key_id)
+            ok = app.reserve_call(self.key_id) is not None
             with lock:
                 granted.append(ok)
 
@@ -286,18 +281,38 @@ class QuotaTests(unittest.TestCase):
         app.MAX_CALLS_PER_KEY = original
         self.assertEqual(sum(1 for g in granted if g), 5)
 
-    def test_meter_reseeds_from_db_next_day(self):
-        # A call from yesterday must not count against today's fresh meter.
-        for _ in range(3):
-            app.log_usage(self.key_id, "/api/scan", 202, 5, "ok", metered=True)
-        import time as _t
-        # force a new day by clearing the in-memory meter and day marker
-        app.QUOTA_USED.clear()
-        app.QUOTA_DAY = None
-        with app.QUOTA_LOCK:
-            app.QUOTA_DAY = int(_t.time()) // 86400
-            app._quota_seed(self.key_id, app.QUOTA_DAY)
-        self.assertEqual(app.QUOTA_USED[self.key_id], 3)
+    def test_midnight_rollover_does_not_free_today_slot(self):
+        # The bug: a request that reserves BEFORE midnight and fails AFTER it must
+        # not decrement TODAY's counter. Simulate the old day explicitly.
+        today = app._today()
+        yesterday = today - 1
+        original = app.MAX_CALLS_PER_KEY
+        app.MAX_CALLS_PER_KEY = 10
+        try:
+            token = app.reserve_call(self.key_id)          # reservations on today
+            stale = (self.key_id, yesterday)                # pretend it was yesterday
+            app.QUOTA_USED.setdefault(yesterday, {})[self.key_id] = 1
+            # today is now used once more by `token` (admission) plus we simulate
+            # filling today to the cap with 10 more direct admissions.
+            app.QUOTA_USED.setdefault(today, {})[self.key_id] = 10
+            # The stale request fails: settling it must touch YESTERDAY, not today.
+            app.settle_call(stale, success=False)
+            self.assertEqual(app.QUOTA_USED[today][self.key_id], 10,
+                             "a yesterday failure must not free a today slot")
+            self.assertFalse(app.reserve_call(self.key_id) is not None,
+                             "today is at the cap and must stay at the cap")
+        finally:
+            app.MAX_CALLS_PER_KEY = original
+            app.settle_call(token, success=True)
+
+    def test_success_after_midnight_moves_unit_to_today(self):
+        today = app._today()
+        yesterday = today - 1
+        app.QUOTA_USED.setdefault(yesterday, {})[self.key_id] = 3
+        app.QUOTA_USED.setdefault(today, {})[self.key_id] = 0
+        app.settle_call((self.key_id, yesterday), success=True)
+        self.assertEqual(app.QUOTA_USED[today][self.key_id], 1,
+                         "a success crossing midnight must count in today")
 
 
 class KeyCapConcurrencyTests(unittest.TestCase):
