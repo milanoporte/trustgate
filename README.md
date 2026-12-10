@@ -54,8 +54,9 @@ can be read only by the key that created it.
 **Reads are public, writes are keyed.** `GET /api/stats`, `GET /api/agent` and
 `GET /api/health` need no key, so a reviewer can inspect live chain state with
 `curl` alone. Creating a key is unauthenticated (a developer needs a first key
-somehow) but throttled per client IP; each key has a daily call cap. A key can
-see and revoke only itself — no key can enumerate the other tenants.
+somehow) but throttled per client IP; each key has a daily cap that counts only
+metered chain writes — polling a job or reading state never spends it. A key can
+see and revoke only itself, and only read its own jobs.
 
 **The CLI's output is parsed defensively.** `genlayer call` prints a `Result:`
 banner, then a value, then unrelated `genlayer-js` chatter. The parser walks to
@@ -118,12 +119,13 @@ Environment overrides: `TRUSTGATE_DB`, `GENLAYER_BIN`, `SCANNER_ADDR`,
 python3 tests/test_trustgate.py
 ```
 
-37 tests, no network, no fixtures. They cover the CLI-output parser (the
+43 tests, no network, no fixtures. They cover the CLI-output parser (the
 fragile boundary, including malformed and deeply nested input), input
 validation, key hashing and revocation, per-key scoping of listings, the exact
-daily quota (no double-counting, no over-admission under concurrency), the
-creation throttle, the job concurrency cap and slot release on start failure,
-and cache expiry.
+daily quota (no double-counting, and a boundary race that admits exactly one
+call when N threads hit the last free unit), the creation throttle, concurrent
+key creation never overshooting the cap, the job concurrency cap and slot
+release on start failure, and cache expiry.
 
 ## What this is not
 
