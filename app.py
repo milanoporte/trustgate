@@ -42,14 +42,25 @@ STATIC = os.path.join(HERE, "static")
 DB_PATH = os.environ.get("TRUSTGATE_DB", os.path.join(HERE, "trustgate.db"))
 GENLAYER = os.environ.get("GENLAYER_BIN", os.path.expanduser("~/.local/bin/genlayer"))
 
-SCANNER = os.environ.get("SCANNER_ADDR", "0x9B691BA4Db273bfA270D8b4aC7e283F0389B3e6c")
-AUDITOR = os.environ.get("AUDITOR_ADDR", "0xc25C7FD789cD5bdb0EEfA6F0f524eb6a78e3B29A")
+SCANNER = os.environ.get("SCANNER_ADDR", "0xc1c09fAf9646500eb3A078Bd445D5c564460D9b8")
+AUDITOR = os.environ.get("AUDITOR_ADDR", "0x512A228D62674F6E9A74700eFe6DF600ebCb0ef2")
 
 TRANSIENT = re.compile(
     r"fetch failed|ETIMEDOUT|ENETUNREACH|Unable to read the Studio chain id|"
     r"socket hang up|ECONNRESET|Unexpected token '<'|timed out",
     re.IGNORECASE,
 )
+
+# Failures that can only happen before a transaction exists, so retrying them
+# cannot submit the same write twice.
+PRESUBMIT = re.compile(
+    r"Unable to read the Studio chain id|fetch failed|ETIMEDOUT|ENETUNREACH|"
+    r"socket hang up|ECONNRESET|timed out",
+    re.IGNORECASE,
+)
+
+TX_HASH = re.compile(r"Write Transaction Hash:\s*(0x[0-9a-fA-F]{64})")
+REVERTED = re.compile(r"FINISHED_WITH_ERROR|leader execution result: ERROR", re.IGNORECASE)
 
 MAX_CONTENT = 8000
 MAX_TASK = 2000
@@ -293,23 +304,163 @@ def chain_call(contract, method, args):
     return _result_payload(out)
 
 
-def chain_write(contract, method, args):
+def chain_write(contract, method, args, attempts=3):
+    """Send one write and report what actually happened to it.
+
+    A write is never blindly retried: once the CLI has produced a transaction
+    hash the transaction exists, and sending it again would apply the same
+    state change twice (an audit row, a new verdict). Retries happen only when
+    the output proves the transaction was never submitted -- the client could
+    not even read the chain id or the estimate step died before signing.
+
+    Returns a dict with a `status` of:
+      * ``accepted``    -- consensus reached and the call executed
+      * ``reverted``    -- consensus (or simulation) ran the call and it failed
+      * ``undetermined``-- the CLI returned without telling us the outcome; the
+                          transaction may or may not be on chain
+    plus ``consensus``, ``tx_hash`` and ``detail``.
+    """
     argv = _argv("write", contract, method, args)
-    code, out = _run_cli(argv, timeout=600, attempts=6)
-    accepted = "ACCEPTED" in out
-    undetermined = "UNDETERMINED" in out or "consensusStatus: 'UNDETERMINED'" in out
-    if not accepted and not undetermined:
-        raise ChainError(out.strip()[-600:] or "write failed")
-    return {
-        "accepted": accepted,
-        "undetermined": undetermined,
-        "consensus": "ACCEPTED" if accepted else "UNDETERMINED",
-        "raw_tail": out.strip()[-500:],
+    out = ""
+    for attempt in range(attempts):
+        code, out = _run_cli(argv, timeout=600, attempts=1)
+        tx_hash = TX_HASH.search(out)
+        if tx_hash:
+            break
+        if PRESUBMIT.search(out):
+            # The transaction was never created, so a retry cannot duplicate it.
+            time.sleep(3 + attempt * 3)
+            continue
+        break
+
+    tx_hash = TX_HASH.search(out)
+    detail = out.strip()[-500:]
+    common = {
+        "tx_hash": tx_hash.group(1) if tx_hash else "",
+        "detail": detail,
     }
+
+    if REVERTED.search(out):
+        return {"status": "reverted", "consensus": "REJECTED", **common}
+    if "UNDETERMINED" in out:
+        return {"status": "undetermined", "consensus": "UNDETERMINED", **common}
+    if "ACCEPTED" in out:
+        return {"status": "accepted", "consensus": "ACCEPTED", **common}
+    return {"status": "undetermined", "consensus": "UNKNOWN", **common}
 
 
 class ChainError(RuntimeError):
     pass
+
+
+# --------------------------------------------------------------- writer bind
+
+SIGNER = {"address": "", "read_at": 0.0}
+SIGNER_TTL = 300
+
+
+def signer_address():
+    """The address the local CLI signs with, read from the CLI and cached.
+
+    The auditor contract binds ``submit_audit`` to ``gl.message.sender_address``,
+    so the only account TrustGate can honestly audit is its own. Reading the
+    address from the CLI (rather than accepting one from the request body) is
+    what makes that binding checkable at the edge.
+    """
+    now = time.time()
+    if SIGNER["address"] and now - SIGNER["read_at"] < SIGNER_TTL:
+        return SIGNER["address"]
+    code, out = _run_cli([GENLAYER, "account", "show"], timeout=90, attempts=2)
+    match = re.search(r"0x[0-9a-fA-F]{40}", out)
+    if code != 0 or not match:
+        raise ChainError("could not read the signing address from the genlayer CLI")
+    SIGNER["address"] = match.group(0)
+    SIGNER["read_at"] = now
+    return match.group(0)
+
+
+def same_address(left, right):
+    return str(left or "").strip().lower() == str(right or "").strip().lower()
+
+
+def signer_cached():
+    """The signing address if it is already known (never triggers a CLI call)."""
+    if SIGNER["address"] and time.time() - SIGNER["read_at"] < SIGNER_TTL:
+        return SIGNER["address"]
+    return ""
+
+
+def warm_signer():
+    """Read the signing address once at startup, so reads never trigger it."""
+    try:
+        signer_address()
+    except Exception:
+        pass
+
+
+# The contract derives the checklist from the caller's criteria text with these
+# exact rules; TrustGate re-derives them to recognise its own audit row.
+_BULLET = re.compile(r"^(?:[-*+]|\u2022|\d{1,2}[).:]|[a-z][).])\s+", re.IGNORECASE)
+MAX_CHECKLIST = 8
+MAX_LABEL = 120
+
+
+def _squeeze(text):
+    out = " ".join(str(text).split())
+    return out[:MAX_LABEL]
+
+
+def derive_labels(criteria):
+    """The ordered checklist the contract will store for this criteria text."""
+    items = []
+    for raw in (criteria or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        line = _BULLET.sub("", line).strip()
+        if line:
+            items.append(_squeeze(line))
+    if len(items) < 2 or len(items) > MAX_CHECKLIST:
+        return [_squeeze((criteria or "").strip())]
+    return items
+
+
+def verify_audit_record(agent, expected_index, labels):
+    """Read the audit row for this job and prove it is this job's row.
+
+    An audit index is only meaningful together with the agent, and the row's
+    checklist labels are derived from the criteria this job sent, so a record
+    written by a different caller (or a different submission) cannot be passed
+    off as this job's result.
+    """
+    raw = chain_call(AUDITOR, "get_audit", [agent, int(expected_index)])
+    if isinstance(raw, str):
+        try:
+            record = json.loads(raw)
+        except Exception:
+            return False, None
+    elif isinstance(raw, dict):
+        record = raw
+    else:
+        return False, None
+    if not isinstance(record, dict) or not record:
+        return False, None
+    try:
+        stored_index = int(record.get("audit_index", -1))
+    except Exception:
+        return False, None
+    if stored_index != int(expected_index):
+        return False, None
+    if not same_address(record.get("agent"), agent):
+        return False, None
+    stored_labels = [
+        str(row.get("criterion", ""))
+        for row in record.get("criteria") or []
+        if isinstance(row, dict)
+    ]
+    if stored_labels != list(labels):
+        return False, None
+    return True, record
 
 
 # ------------------------------------------------------------------- storage
@@ -683,12 +834,83 @@ def job_get(job_id):
         return dict(job) if job else None
 
 
+RECONCILE_AFTER = 30
+
+
+def reconcile_job(job):
+    """Try to turn an undetermined job into a verified one with reads only.
+
+    This never re-sends the write. It asks the chain whether the state the job
+    wanted is there: for a scan, whether the id is bound to these exact bytes;
+    for an audit, whether the row at the next index carries this job's checklist.
+    Returns a result dict, or None when the chain still does not show it.
+    """
+    info = job.get("reconcile") or {}
+    kind = info.get("kind")
+    try:
+        return _reconcile_kind(kind, info)
+    except ChainError:
+        # A flaky read must not turn a poll into an error: the job stays
+        # undetermined and the next poll tries again.
+        return None
+
+
+def _reconcile_kind(kind, info):
+    if kind == "scan":
+        content_id = info.get("content_id")
+        content = info.get("content", "")
+        if not content_id or chain_call(SCANNER, "verdict_matches", [content_id, content]) is not True:
+            return None
+        raw = chain_call(SCANNER, "get_verdict", [content_id])
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = {"raw": raw}
+        return {
+            "content_id": content_id,
+            "status": "done",
+            "verified": True,
+            "consensus": "ACCEPTED (reconciled)",
+            "is_safe": chain_call(SCANNER, "is_safe", [content_id]),
+            "scan": raw or {},
+            "explorer": f"https://explorer-studio.genlayer.com/address/{SCANNER}",
+        }
+
+    if kind == "audit":
+        agent = info.get("agent")
+        expected = info.get("expected_index")
+        labels = info.get("labels") or []
+        if not agent or expected is None:
+            return None
+        landed, record = verify_audit_record(agent, expected, labels)
+        if not landed:
+            return None
+        return {
+            "agent": agent,
+            "status": "done",
+            "verified": True,
+            "consensus": "ACCEPTED (reconciled)",
+            "audit_index": int(expected),
+            "record": record,
+            "agent_state": chain_call(AUDITOR, "get_agent", [agent]),
+        }
+
+    return None
+
+
 def run_job(job_id, fn):
     def worker():
         started = time.time()
         try:
             result = fn()
-            job_update(job_id, state="done", result=result,
+            # A write whose on-chain outcome is unknown is not a success: the
+            # job keeps that state so a caller can see the difference instead of
+            # reading a record that may not belong to its request.
+            state = "done"
+            if isinstance(result, dict) and result.get("status") == "undetermined":
+                state = "undetermined"
+            job_update(job_id, state=state, result=result,
                        finished=time.time(), ms=int((time.time() - started) * 1000))
         except Exception as exc:
             job_update(job_id, state="error", error=str(exc)[:600],
@@ -732,10 +954,42 @@ def slug(prefix):
 # ------------------------------------------------------------ domain actions
 
 
-def do_scan(content, content_id=None):
-    """Scan one piece of untrusted text and return the on-chain verdict."""
+def do_scan(content, content_id=None, job_id=None):
+    """Scan one piece of untrusted text and return the on-chain verdict.
+
+    The scanner binds an id to sha256(content), so this function can prove that
+    the verdict it returns is about the bytes the caller sent. It never reports
+    a verdict for a write it could not verify.
+    """
     content_id = content_id or slug("scan")
+    if job_id:
+        job_update(
+            job_id,
+            reconcile={"kind": "scan", "content_id": content_id, "content": content},
+        )
+
     write = chain_write(SCANNER, "scan_text", [content_id, content])
+    if write["status"] == "reverted":
+        # A revert is not automatically a failure of this call: the id may
+        # already hold a verdict for exactly these bytes. The content digest
+        # decides, not the CLI message.
+        if chain_call(SCANNER, "verdict_matches", [content_id, content]) is not True:
+            raise ChainError(write["detail"] or "the scanner rejected the write")
+
+    matched = chain_call(SCANNER, "verdict_matches", [content_id, content])
+    if matched is not True:
+        # Undetermined (or landed without our bytes): report the uncertainty,
+        # never a verdict that no read has tied to this content.
+        return {
+            "content_id": content_id,
+            "status": "undetermined",
+            "consensus": write["consensus"],
+            "tx_hash": write["tx_hash"],
+            "reason": "the scan write is not verified on chain yet; "
+                      "no verdict is returned until a read confirms the digest",
+            "explorer": f"https://explorer-studio.genlayer.com/address/{SCANNER}",
+        }
+
     raw = chain_call(SCANNER, "get_verdict", [content_id])
     if isinstance(raw, str):
         try:
@@ -747,37 +1001,89 @@ def do_scan(content, content_id=None):
     cache_drop("stats")
     return {
         "content_id": content_id,
+        "status": "done",
+        "verified": True,
         "consensus": write["consensus"],
+        "tx_hash": write["tx_hash"],
         "is_safe": verdict,
         "scan": record,
         "explorer": f"https://explorer-studio.genlayer.com/address/{SCANNER}",
     }
 
 
-def do_audit(agent, task, criteria, output, urls_json="[]"):
-    """Run one output audit and return the stored record."""
+def do_audit(agent, task, criteria, output, urls_json="[]", job_id=None):
+    """Run one output audit and return the stored record for *this* job.
+
+    Three rules are enforced here, all of them reported by the portal review:
+    the audit target must be the account that signs the write, a write whose
+    outcome is unknown is never repeated or dressed up as success, and the
+    record handed back is read by index and verified against this job's
+    checklist before it is returned.
+    """
     agent = agent.strip()
     if not re.fullmatch(r"0x[0-9a-fA-F]{40}", agent):
         raise ValueError("agent must be a 0x-prefixed 40-byte address")
-    try:
-        registered = chain_call(AUDITOR, "get_agent", [agent])
-    except ChainError:
-        registered = None
-    if not registered:
-        chain_write(AUDITOR, "register", ["trustgate-demo"])
-        registered = chain_call(AUDITOR, "get_agent", [agent])
+
+    signer = signer_address()
+    if not same_address(agent, signer):
+        raise ValueError(
+            "agent must be the account that signs the audit: the contract stores "
+            f"submit_audit under the caller address {signer}, so an audit for {agent} "
+            "could only be reported by reading someone else's record"
+        )
+
+    state = chain_call(AUDITOR, "get_agent", [agent]) or {}
+    if not state.get("registered"):
+        registered = chain_write(AUDITOR, "register", ["trustgate"])
+        if registered["status"] == "reverted":
+            raise ChainError(registered["detail"] or "register was rejected")
+        state = chain_call(AUDITOR, "get_agent", [agent]) or {}
+        if not state.get("registered"):
+            return {
+                "agent": agent,
+                "status": "undetermined",
+                "consensus": registered["consensus"],
+                "tx_hash": registered["tx_hash"],
+                "reason": "agent registration is not confirmed on chain yet",
+            }
+
+    expected_index = int(state.get("audits", 0)) + 1
+    labels = derive_labels(criteria)
+    if job_id:
+        job_update(
+            job_id,
+            reconcile={
+                "kind": "audit",
+                "agent": agent,
+                "expected_index": expected_index,
+                "labels": labels,
+            },
+        )
 
     write = chain_write(AUDITOR, "submit_audit", [task, criteria, output, urls_json])
-    record = chain_call(AUDITOR, "get_last_audit", [agent])
-    if isinstance(record, str):
-        try:
-            record = json.loads(record)
-        except Exception:
-            record = {"raw": record}
+    if write["status"] == "reverted":
+        raise ChainError(write["detail"] or "the auditor rejected the audit")
+
+    landed, record = verify_audit_record(agent, expected_index, labels)
+    if not landed:
+        return {
+            "agent": agent,
+            "status": "undetermined",
+            "consensus": write["consensus"],
+            "tx_hash": write["tx_hash"],
+            "expected_index": expected_index,
+            "reason": "no stored audit row matches this job yet; the record is not "
+                      "reported until a read verifies the index and checklist",
+        }
+
     cache_drop("stats", "agent:" + agent.lower())
     return {
         "agent": agent,
+        "status": "done",
+        "verified": True,
         "consensus": write["consensus"],
+        "tx_hash": write["tx_hash"],
+        "audit_index": expected_index,
         "record": record,
         "agent_state": chain_call(AUDITOR, "get_agent", [agent]),
     }
@@ -990,6 +1296,7 @@ class Handler(BaseHTTPRequestHandler):
             "ok": True,
             "service": "trustgate",
             "contracts": {"scanner": SCANNER, "auditor": AUDITOR},
+            "signer": signer_cached(),
             "network": "studionet (61999)",
             "uptime": int(time.time() - STARTED),
         }
@@ -1002,7 +1309,7 @@ class Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{3,64}", content_id):
             raise ValueError("content_id must be 3-64 safe characters")
         job_id = new_job("scan", {"content_id": content_id}, owner=key["id"])
-        if not run_job(job_id, lambda: do_scan(content, content_id)):
+        if not run_job(job_id, lambda: do_scan(content, content_id, job_id)):
             return 503, {"job_id": job_id, "error": "busy", "poll": f"/api/jobs/{job_id}"}
         return 202, {"job_id": job_id, "poll": f"/api/jobs/{job_id}"}
 
@@ -1016,9 +1323,19 @@ class Handler(BaseHTTPRequestHandler):
         urls = body.get("evidence_urls") or []
         if not isinstance(urls, list):
             raise ValueError("evidence_urls must be a list")
+        # Reject a mismatched target before spending a job slot or a chain call:
+        # the auditor contract records submit_audit under the signing address,
+        # so an audit aimed at another address could never be this service's
+        # record.
+        signer = signer_address()
+        if not same_address(agent, signer):
+            raise ValueError(
+                "agent must be the account that signs the audit "
+                f"({signer}); the contract binds submit_audit to its caller"
+            )
         urls_json = json.dumps([str(u)[:300] for u in urls[:3]])
         job_id = new_job("audit", {"agent": agent}, owner=key["id"])
-        if not run_job(job_id, lambda: do_audit(agent, task, criteria, output, urls_json)):
+        if not run_job(job_id, lambda: do_audit(agent, task, criteria, output, urls_json, job_id)):
             return 503, {"job_id": job_id, "error": "busy", "poll": f"/api/jobs/{job_id}"}
         return 202, {"job_id": job_id, "poll": f"/api/jobs/{job_id}"}
 
@@ -1031,8 +1348,19 @@ class Handler(BaseHTTPRequestHandler):
         # that created it may read its result.
         if job.get("owner") and key and job["owner"] != key["id"]:
             return 404, {"error": "unknown job", "job_id": job_id}
+
+        # An undetermined write is settled by reading the chain, never by
+        # resending it. Reading is idempotent, so polling can safely try again.
+        if job.get("state") == "undetermined" and method == "POST":
+            if time.time() - (job.get("finished") or 0) >= RECONCILE_AFTER:
+                reconciled = reconcile_job(job)
+                if reconciled:
+                    job_update(job_id, state="done", result=reconciled)
+                    job = job_get(job_id) or job
+
         job.pop("params", None)
         job.pop("owner", None)
+        job.pop("reconcile", None)
         return 200, job
 
     @route("GET", "/api/stats", auth=False, quota=False)
@@ -1112,6 +1440,7 @@ def main():
 
     os.makedirs(STATIC, exist_ok=True)
     init_db()
+    threading.Thread(target=warm_signer, daemon=True).start()
     server = Server((args.host, args.port), Handler)
     print(f"trustgate listening on http://{args.host}:{args.port}", flush=True)
     print(f"scanner={SCANNER} auditor={AUDITOR}", flush=True)

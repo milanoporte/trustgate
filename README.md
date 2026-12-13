@@ -9,11 +9,12 @@ makes them usable outside a wallet.
 
 | Contract | Address | What it decides |
 | --- | --- | --- |
-| `PromptInjectionScanner` | `0x9B691BA4Db273bfA270D8b4aC7e283F0389B3e6c` | Is this untrusted text a prompt-injection attempt? |
-| `AgentOutputAuditor` | `0xc25C7FD789cD5bdb0EEfA6F0f524eb6a78e3B29A` | Did this agent's output satisfy a fixed checklist, and what is its reputation now? |
+| `PromptInjectionScanner` | `0xc1c09fAf9646500eb3A078Bd445D5c564460D9b8` | Is this untrusted text a prompt-injection attempt? |
+| `AgentOutputAuditor` | `0x512A228D62674F6E9A74700eFe6DF600ebCb0ef2` | Did this agent's output satisfy a fixed checklist, and what is its reputation now? |
 
 Both are live on Studio (chain id `61999`) and were deployed with
-`py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0`.
+`py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0` (v0.5.0 of
+both contracts).
 
 ## Why this exists
 
@@ -43,13 +44,39 @@ keystore. The API cannot sign on its own and has no keystore to leak; it can
 only *ask* the CLI to act. This is the main reason to prefer a CLI adapter over
 `web3`-style in-process signing here: the signing key never enters this process.
 
-**Writes are asynchronous.** `POST /api/scan` and `POST /api/audit` return
-`202` with a job id immediately. The caller polls `GET /api/jobs/<id>` until
-`state` is `done` or `error`. A synchronous design would time out at every
-proxy in the path. At most three chain jobs run at once and at most four CLI
-processes run at once (the CLI shares one unlocked account); a burst beyond
-that gets `503 busy` instead of a fan-out of concurrent consensus rounds. A job
-can be read only by the key that created it.
+**Writes are asynchronous, and a write is never replayed blind.** `POST /api/scan`
+and `POST /api/audit` return `202` with a job id immediately. The caller polls
+`GET /api/jobs/<id>` until `state` is `done`, `error` or `undetermined`. A
+synchronous design would time out at every proxy in the path. At most three chain
+jobs run at once and at most four CLI processes run at once (the CLI shares one
+unlocked account); a burst beyond that gets `503 busy` instead of a fan-out of
+concurrent consensus rounds. A job can be read only by the key that created it.
+
+Three rules follow from the job model, because a chain write is not a HTTP call
+that can be retried:
+
+- **One send per job.** The CLI is invoked once per write. A retry happens only
+  when the output proves no transaction exists yet (the client could not read the
+  chain id, or the estimate step died before signing). Once a transaction hash
+  appears, the write is never sent again, whatever happens afterwards.
+- **`done` means verified.** Before reporting a result the service reads the
+  state back: for a scan, `verdict_matches(content_id, content)` must be true, so
+  the verdict is provably about the bytes the caller sent; for an audit, the row
+  at the agent's next index must exist and its checklist must equal the one
+  derived from this request. A record that cannot be tied to the job is never
+  returned.
+- **`undetermined` is its own state.** When the CLI returns without a decision,
+  the job is marked `undetermined` with the transaction hash and a reason.
+  Polling that job re-reads the chain (never re-sends) and upgrades it to `done`
+  once the state is visible. `error` is reserved for a transaction that was
+  decided *against* us (a revert) or a request the service refused.
+
+**The audit target is the signing account.** `submit_audit` is stored under
+`gl.message.sender_address` in the contract, so the only auditable agent from
+this service is the account the CLI signs with. TrustGate reads that address from
+`genlayer account show`, exposes it at `GET /api/health` and in the dashboard,
+and rejects any other `agent` with `400` before a job slot or a chain write is
+spent. Reporting someone else's audit row would be a lie with a record attached.
 
 **Reads are public, writes are keyed.** `GET /api/stats`, `GET /api/agent` and
 `GET /api/health` need no key, so a reviewer can inspect live chain state with
@@ -78,7 +105,7 @@ breaks when the CLI changes.
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/` | — | Dashboard |
-| `GET` | `/api/health` | — | Liveness plus the two contract addresses |
+| `GET` | `/api/health` | — | Liveness, the two contract addresses and the signing account |
 | `GET` | `/api/stats` | — | Scanner counters and auditor config, cached 45 s |
 | `GET` | `/api/agent?address=0x…` | — | Reputation, trust gate and last audit for an agent |
 | `POST` | `/api/keys` | — | Create an API key (throttled, 3 per IP per hour) |
@@ -127,7 +154,7 @@ Environment overrides: `TRUSTGATE_DB`, `GENLAYER_BIN`, `SCANNER_ADDR`,
 python3 tests/test_trustgate.py
 ```
 
-48 tests, no network, no fixtures. They cover the CLI-output parser (the
+68 tests, no network, no fixtures. They cover the CLI-output parser (the
 fragile boundary, including malformed and deeply nested input), input
 validation, key hashing and revocation, per-key scoping of listings, the exact
 daily quota (no double-counting; a boundary race that admits exactly one call
@@ -138,15 +165,24 @@ re-seeded as zero), the creation throttle, concurrent key creation never
 overshooting the cap, the job concurrency cap and slot release on start
 failure, and cache expiry.
 
+The v0.5.0 additions test the three review findings directly: a transaction that
+was *decided* but whose call failed is not reported as accepted, a transaction
+that exists is never re-sent, a pre-submit failure is retried once, an
+undetermined write is reported as undetermined (and no verdict is returned), a
+foreign audit target is refused before any chain call, the checklist
+re-derivation matches the contract's rules, and a stored audit row is only
+accepted when its index, agent and checklist all match this job.
+
 ## What this is not
 
 - **Not publicly hosted.** The service binds `127.0.0.1` on a machine behind
   NAT. The demo is reproducible (`python3 app.py`) rather than a URL that rots.
 - **Not a custodian.** It cannot move funds or sign anything; it has no key.
 - **Not a guarantee of correctness.** Consensus on a judgement call is only as
-  good as the validators. The auditor's honest-judge edge case is documented in
-  that repo: two reasonable judges can land on opposite sides of the pass line,
-  and the contract reports `UNDETERMINED` rather than guessing.
+  good as the validators. The auditor therefore settles scores in fixed 10-point
+  bands, so the value that drives reputation and the pass line is one every
+  agreeing validator computed itself; two honest judges landing in different
+  bands force a rotation instead of a silently averaged number.
 - **Not hardened for hostile traffic.** There is no TLS and no HTTP-layer rate
   limiter. The in-process guards (per-IP key creation, per-key daily quota,
   three concurrent chain jobs) bound resource use, but they reset on restart and

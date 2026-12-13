@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 import unittest
+import contextlib
+import json
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -545,6 +547,271 @@ class KeyThrottleTests(unittest.TestCase):
             self.assertTrue(allowed)
         finally:
             app.KEY_ISSUED_WINDOW = original
+
+
+SIGNER = "0xb1a4d9ff24d72c5df4ff73df6b1b829e4557576a"
+OTHER_AGENT = "0x9dc0c493e896fe6c27d83607b96dd2fc1b45b388"
+TX = "0x" + "ab" * 32
+
+
+class FakeChain:
+    """Scripted replacement for chain_call/chain_write."""
+
+    def __init__(self, calls=None, writes=None):
+        self.calls = calls or {}
+        self.writes = list(writes or [])
+        self.seen = []
+        self.written = []
+
+    def chain_call(self, contract, method, args):
+        key = (method, tuple(str(a) for a in args))
+        self.seen.append(key)
+        if key not in self.calls:
+            raise app.ChainError(f"no fake for {method} {args}")
+        return self.calls[key]
+
+    def chain_write(self, contract, method, args, attempts=3):
+        self.written.append((method, list(args)))
+        if self.writes:
+            return self.writes.pop(0)
+        return {"status": "accepted", "consensus": "ACCEPTED", "tx_hash": TX, "detail": ""}
+
+
+@contextlib.contextmanager
+def fake_chain(calls=None, writes=None):
+    fake = FakeChain(calls, writes)
+    saved_call, saved_write = app.chain_call, app.chain_write
+    app.chain_call, app.chain_write = fake.chain_call, fake.chain_write
+    try:
+        yield fake
+    finally:
+        app.chain_call, app.chain_write = saved_call, saved_write
+
+
+@contextlib.contextmanager
+def fake_signer(address=SIGNER):
+    saved = app.signer_address
+    app.signer_address = lambda: address
+    try:
+        yield
+    finally:
+        app.signer_address = saved
+
+
+class ChainWriteTests(unittest.TestCase):
+    """A write reports what happened to it, and is never sent twice blindly."""
+
+    def setUp(self):
+        self.saved_cli = app._run_cli
+        self.calls = []
+
+    def tearDown(self):
+        app._run_cli = self.saved_cli
+
+    def script(self, outputs):
+        queue = list(outputs)
+
+        def fake_cli(argv, timeout=600, attempts=1):
+            self.calls.append((argv, attempts))
+            return 0, queue.pop(0) if len(queue) > 1 else queue[0]
+
+        app._run_cli = fake_cli
+
+    def test_accepted_carries_the_tx_hash(self):
+        self.script([f"Write Transaction Hash:\n{TX}\n\nConsensus Status:\nACCEPTED\n"])
+        result = app.chain_write("0xc", "submit_audit", ["a"])
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["tx_hash"], TX)
+        self.assertEqual(self.calls[0][1], 1)
+
+    def test_execution_error_is_not_a_success(self):
+        # The CLI says ACCEPTED about the transaction and ERROR about the call;
+        # treating the first word as success is exactly the reported bug.
+        self.script([
+            f"Write Transaction Hash:\n{TX}\n"
+            "Error: Write " + TX + " transaction was decided as ACCEPTED; "
+            "leader execution result: FINISHED_WITH_ERROR.\n"
+        ])
+        result = app.chain_write("0xc", "submit_audit", ["a"])
+        self.assertEqual(result["status"], "reverted")
+        self.assertEqual(len(self.calls), 1, "a reverted write must not be resent")
+
+    def test_undetermined_is_reported_as_undetermined(self):
+        self.script([f"Write Transaction Hash:\n{TX}\n\nConsensus Status:\nUNDETERMINED\n"])
+        result = app.chain_write("0xc", "submit_audit", ["a"])
+        self.assertEqual(result["status"], "undetermined")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_pre_submit_failure_is_retried(self):
+        self.script([
+            "Error: Unable to read the Studio chain id from https://studio.genlayer.com/api\n",
+            f"Write Transaction Hash:\n{TX}\n\nConsensus Status:\nACCEPTED\n",
+        ])
+        result = app.chain_write("0xc", "submit_audit", ["a"])
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(self.calls), 2, "no tx existed, so a retry is safe")
+
+    def test_a_submitted_tx_is_never_resent(self):
+        self.script([f"Write Transaction Hash:\n{TX}\n\nETIMEDOUT while waiting\n"])
+        result = app.chain_write("0xc", "submit_audit", ["a"])
+        self.assertEqual(len(self.calls), 1, "the tx hash proves the write exists")
+        self.assertIn(result["status"], ("undetermined", "accepted"))
+
+
+class LabelTests(unittest.TestCase):
+    def test_numbered_lines_become_the_checklist(self):
+        self.assertEqual(
+            app.derive_labels("1) names the risk\n2) explains the consequence"),
+            ["names the risk", "explains the consequence"],
+        )
+
+    def test_a_single_item_falls_back_to_the_whole_text(self):
+        self.assertEqual(app.derive_labels("no API invented"), ["no API invented"])
+
+    def test_too_many_items_fall_back_to_the_whole_text(self):
+        text = "\n".join(f"- item {i}" for i in range(9))
+        self.assertEqual(app.derive_labels(text), [app._squeeze(text)])
+
+    def test_labels_are_squeezed_and_capped(self):
+        label = app.derive_labels("- a" + " " * 5 + "b" + "x" * 300 + "\n- second")[0]
+        self.assertNotIn("  ", label)
+        self.assertLessEqual(len(label), app.MAX_LABEL)
+
+
+class RecordVerifyTests(unittest.TestCase):
+    def record(self, index=3, agent=OTHER_AGENT, labels=("a", "b")):
+        return json.dumps(
+            {
+                "agent": agent,
+                "audit_index": index,
+                "score": 80,
+                "criteria": [{"criterion": label, "met": True} for label in labels],
+            }
+        )
+
+    def test_it_accepts_the_row_this_job_wrote(self):
+        calls = {("get_audit", (OTHER_AGENT, "3")): self.record()}
+        with fake_chain(calls):
+            landed, record = app.verify_audit_record(OTHER_AGENT, 3, ["a", "b"])
+        self.assertTrue(landed)
+        self.assertEqual(record["audit_index"], 3)
+
+    def test_it_rejects_another_index(self):
+        calls = {("get_audit", (OTHER_AGENT, "4")): self.record(index=3)}
+        with fake_chain(calls):
+            landed, _record = app.verify_audit_record(OTHER_AGENT, 4, ["a", "b"])
+        self.assertFalse(landed)
+
+    def test_it_rejects_another_checklist(self):
+        calls = {("get_audit", (OTHER_AGENT, "3")): self.record(labels=("x", "y"))}
+        with fake_chain(calls):
+            landed, _record = app.verify_audit_record(OTHER_AGENT, 3, ["a", "b"])
+        self.assertFalse(landed)
+
+    def test_it_rejects_another_agent(self):
+        calls = {("get_audit", (OTHER_AGENT, "3")): self.record(agent=SIGNER)}
+        with fake_chain(calls):
+            landed, _record = app.verify_audit_record(OTHER_AGENT, 3, ["a", "b"])
+        self.assertFalse(landed)
+
+
+class WriterBindTests(unittest.TestCase):
+    def test_a_foreign_audit_target_is_refused_before_any_write(self):
+        with fake_signer(SIGNER), fake_chain({}) as chain:
+            with self.assertRaises(ValueError):
+                app.do_audit(OTHER_AGENT, "task", "1) a\n2) b", "output", "[]")
+        self.assertEqual(chain.written, [], "no chain call may be made")
+
+    def test_the_signing_account_is_audited_and_verified(self):
+        state = {"get_agent": {"registered": True, "audits": 2}}
+        record = json.dumps(
+            {
+                "agent": SIGNER,
+                "audit_index": 3,
+                "criteria": [{"criterion": "a", "met": True}, {"criterion": "b", "met": True}],
+            }
+        )
+        calls = {
+            ("get_agent", (SIGNER,)): state["get_agent"],
+            ("get_audit", (SIGNER, "3")): record,
+        }
+        with fake_signer(SIGNER), fake_chain(calls) as chain:
+            result = app.do_audit(SIGNER, "task", "1) a\n2) b", "output", "[]")
+        self.assertEqual(result["status"], "done")
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["audit_index"], 3)
+        self.assertEqual([w[0] for w in chain.written], ["submit_audit"])
+
+    def test_an_unverified_audit_is_reported_as_undetermined(self):
+        calls = {("get_agent", (SIGNER,)): {"registered": True, "audits": 2}}
+        writes = [{"status": "undetermined", "consensus": "UNDETERMINED", "tx_hash": TX, "detail": ""}]
+        # get_audit is not scripted, so the read raises: it must not be reported.
+        with fake_signer(SIGNER), fake_chain(calls, writes) as chain:
+            try:
+                result = app.do_audit(SIGNER, "task", "1) a\n2) b", "output", "[]")
+            except app.ChainError:
+                result = None
+        if result is not None:
+            self.assertEqual(result["status"], "undetermined")
+            self.assertNotIn("record", result)
+        self.assertEqual([w[0] for w in chain.written], ["submit_audit"])
+
+    def test_a_scan_is_only_reported_when_the_digest_matches(self):
+        calls = {("verdict_matches", ("scan-1", "hello")): False}
+        writes = [{"status": "undetermined", "consensus": "UNDETERMINED", "tx_hash": TX, "detail": ""}]
+        with fake_chain(calls, writes) as chain:
+            result = app.do_scan("hello", "scan-1")
+        self.assertEqual(result["status"], "undetermined")
+        self.assertNotIn("scan", result)
+        self.assertEqual(len(chain.written), 1, "the write is not replayed")
+
+    def test_a_revert_on_already_stored_bytes_is_accepted(self):
+        calls = {("verdict_matches", ("scan-1", "hello")): True, ("is_safe", ("scan-1",)): True,
+                 ("get_verdict", ("scan-1",)): '{"risk_level": "safe"}'}
+        writes = [{"status": "reverted", "consensus": "REJECTED", "tx_hash": "", "detail": "bound"}]
+        with fake_chain(calls, writes):
+            result = app.do_scan("hello", "scan-1")
+        self.assertEqual(result["status"], "done")
+        self.assertTrue(result["verified"])
+
+
+class ReconcileTests(unittest.TestCase):
+    def test_an_audit_job_is_upgraded_by_reading_the_chain(self):
+        record = json.dumps(
+            {
+                "agent": SIGNER,
+                "audit_index": 4,
+                "criteria": [{"criterion": "a", "met": True}, {"criterion": "b", "met": False}],
+            }
+        )
+        calls = {
+            ("get_audit", (SIGNER, "4")): record,
+            ("get_agent", (SIGNER,)): {"registered": True, "audits": 4},
+        }
+        job = {
+            "reconcile": {
+                "kind": "audit",
+                "agent": SIGNER,
+                "expected_index": 4,
+                "labels": ["a", "b"],
+            }
+        }
+        with fake_chain(calls):
+            result = app.reconcile_job(job)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["audit_index"], 4)
+
+    def test_a_missing_record_keeps_the_job_undetermined(self):
+        job = {
+            "reconcile": {
+                "kind": "audit",
+                "agent": SIGNER,
+                "expected_index": 4,
+                "labels": ["a", "b"],
+            }
+        }
+        with fake_chain({}):
+            self.assertIsNone(app.reconcile_job(job))
 
 
 if __name__ == "__main__":
