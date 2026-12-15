@@ -642,20 +642,125 @@ class ChainWriteTests(unittest.TestCase):
         self.assertEqual(result["status"], "undetermined")
         self.assertEqual(len(self.calls), 1)
 
-    def test_a_pre_submit_failure_is_retried(self):
-        self.script([
-            "Error: Unable to read the Studio chain id from https://studio.genlayer.com/api\n",
-            f"Write Transaction Hash:\n{TX}\n\nConsensus Status:\nACCEPTED\n",
-        ])
+    def test_a_refused_write_is_not_called_unsent(self):
+        # The CLI refused the write, but "refused" is still text, not proof that
+        # nothing was broadcast. It stays unknown and is never sent again.
+        self.script(["Error: invalid contract address 0xc\n"])
         result = app.chain_write("0xc", "submit_audit", ["a"])
-        self.assertEqual(result["status"], "accepted")
-        self.assertEqual(len(self.calls), 2, "no tx existed, so a retry is safe")
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result["consensus"], "NOT_SENT")
+        self.assertEqual(len(self.calls), 1, "a write is sent exactly once")
+
+    def test_an_unreadable_chain_id_is_not_called_unsent(self):
+        # This message can appear late, after the transaction was broadcast, so
+        # it proves nothing. It must stay "unknown" and be settled by reading.
+        self.script(["Error: Unable to read the Studio chain id from https://studio.genlayer.com/api\n"])
+        result = app.chain_write("0xc", "submit_audit", ["a"])
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result["consensus"], "NOT_SENT")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_truncated_timeout_is_not_called_unsent(self):
+        # The reported bug: a hash was printed but the tail was truncated, so
+        # all that is left is a timeout line. That is not proof of anything.
+        self.script(["Error: timed out while waiting for the receipt\n"])
+        result = app.chain_write("0xc", "submit_audit", ["a"])
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["consensus"], "UNKNOWN")
+        self.assertEqual(len(self.calls), 1, "the write is not replayed")
 
     def test_a_submitted_tx_is_never_resent(self):
         self.script([f"Write Transaction Hash:\n{TX}\n\nETIMEDOUT while waiting\n"])
         result = app.chain_write("0xc", "submit_audit", ["a"])
         self.assertEqual(len(self.calls), 1, "the tx hash proves the write exists")
         self.assertIn(result["status"], ("undetermined", "accepted"))
+
+    def test_every_write_keeps_its_full_output(self):
+        self.script([f"Write Transaction Hash:\n{TX}\n\nETIMEDOUT\n"])
+        result = app.chain_write("0xc", "submit_audit", ["a"])
+        self.assertTrue(result["log"], "the CLI output is stored on disk")
+        try:
+            with open(result["log"], encoding="utf-8") as handle:
+                saved = handle.read()
+        finally:
+            os.unlink(result["log"])
+        self.assertIn(TX, saved, "the hash survives even when the status is unclear")
+
+
+class RunCliTests(unittest.TestCase):
+    """The CLI wrapper must not lose a hash and must not re-run a write."""
+
+    def setUp(self):
+        self.saved_run = app.subprocess.run
+        self.runs = 0
+
+    def tearDown(self):
+        app.subprocess.run = self.saved_run
+
+    def stub(self, text):
+        class Proc:
+            returncode = 1
+            stdout = text.encode()
+            stderr = b""
+
+        def fake_run(*_args, **_kwargs):
+            self.runs += 1
+            return Proc()
+
+        app.subprocess.run = fake_run
+
+    def test_the_whole_output_is_returned(self):
+        self.stub(f"Write Transaction Hash:\n{TX}\nError: timed out\n")
+        _code, out = app._run_cli(["genlayer", "write", "0xc", "m"], attempts=1)
+        self.assertIn(TX, out, "a truncated tail would hide the hash")
+        self.assertEqual(self.runs, 1)
+
+    def test_a_hashed_output_is_never_rerun(self):
+        self.stub(f"Write Transaction Hash:\n{TX}\nETIMEDOUT\n")
+        app._run_cli(["genlayer", "write", "0xc", "m"], attempts=5)
+        self.assertEqual(self.runs, 1, "a hash means a transaction exists")
+
+
+class SettleTests(unittest.TestCase):
+    """An inconclusive write is settled by reading, never by sending again."""
+
+    def setUp(self):
+        self.saved = app.WRITE_SETTLE
+        app.WRITE_SETTLE = 0
+
+    def tearDown(self):
+        app.WRITE_SETTLE = self.saved
+
+    def test_a_landed_write_is_reported_as_landed(self):
+        landed, settled = app.settle_write({"status": "unknown"}, lambda: True, "scan_text")
+        self.assertTrue(landed)
+        self.assertEqual(settled, "landed")
+
+    def test_a_reverted_write_is_only_landed_when_the_read_matches(self):
+        # A revert says the transaction was refused, not that the caller's request
+        # has no answer: the contract refuses a write whose id already holds the
+        # same result. The read decides, so a revert never becomes a success on
+        # its own, and never gets a waiting loop either.
+        landed, settled = app.settle_write({"status": "reverted"}, lambda: False, "scan_text")
+        self.assertFalse(landed)
+        self.assertEqual(settled, "unsettled")
+        landed, settled = app.settle_write({"status": "reverted"}, lambda: True, "scan_text")
+        self.assertTrue(landed)
+        self.assertEqual(settled, "landed")
+
+    def test_a_not_waiting_write_is_never_a_landing(self):
+        # No read confirms the write: the settler must not invent a landing.
+        landed, settled = app.settle_write({"status": "unknown"}, lambda: False, "scan_text")
+        self.assertFalse(landed)
+        self.assertEqual(settled, "unsettled")
+
+    def test_a_failing_read_does_not_become_a_landing(self):
+        def boom():
+            raise app.ChainError("rpc down")
+
+        landed, settled = app.settle_write({"status": "undetermined"}, boom, "scan_text")
+        self.assertFalse(landed)
+        self.assertEqual(settled, "unsettled")
 
 
 class LabelTests(unittest.TestCase):
@@ -716,6 +821,15 @@ class RecordVerifyTests(unittest.TestCase):
 
 
 class WriterBindTests(unittest.TestCase):
+    """Only the signing account is audited, and a write is never replayed."""
+
+    def setUp(self):
+        self.saved_settle = app.WRITE_SETTLE
+        app.WRITE_SETTLE = 0
+
+    def tearDown(self):
+        app.WRITE_SETTLE = self.saved_settle
+
     def test_a_foreign_audit_target_is_refused_before_any_write(self):
         with fake_signer(SIGNER), fake_chain({}) as chain:
             with self.assertRaises(ValueError):
@@ -771,6 +885,45 @@ class WriterBindTests(unittest.TestCase):
         writes = [{"status": "reverted", "consensus": "REJECTED", "tx_hash": "", "detail": "bound"}]
         with fake_chain(calls, writes):
             result = app.do_scan("hello", "scan-1")
+        self.assertEqual(result["status"], "done")
+        self.assertTrue(result["verified"])
+
+    def test_a_refused_scan_is_reported_as_undetermined_not_as_unsent(self):
+        # A refused write is not proof that nothing was broadcast, so the caller
+        # gets uncertainty and no verdict -- never "please retry".
+        calls = {("verdict_matches", ("scan-1", "hello")): False}
+        writes = [{"status": "unknown", "consensus": "UNKNOWN", "tx_hash": "",
+                   "detail": "Error: invalid contract address"}]
+        with fake_chain(calls, writes):
+            result = app.do_scan("hello", "scan-1")
+        self.assertEqual(result["status"], "undetermined")
+        self.assertNotIn("is_safe", result)
+        self.assertIn("not verified", result["reason"])
+
+    def test_a_late_landing_is_reported_as_done(self):        # The immediate read misses and a later one sees the record: the write
+        # did land, so the honest answer is "done", not "undetermined".
+        saved_call = app.chain_call
+        seen = {"matches": 0}
+
+        def fake_call(contract, method, args):
+            if method == "verdict_matches":
+                seen["matches"] += 1
+                return seen["matches"] > 1
+            if method == "is_safe":
+                return True
+            return '{"risk_level": "safe"}'
+
+        app.chain_call = fake_call
+        saved_settle, saved_poll = app.WRITE_SETTLE, app.WRITE_POLL
+        app.WRITE_SETTLE, app.WRITE_POLL = 5, 0.01
+        writes = [{"status": "unknown", "consensus": "UNKNOWN", "tx_hash": "", "detail": "timed out"}]
+        try:
+            with fake_chain({}, writes):
+                app.chain_call = fake_call
+                result = app.do_scan("hello", "scan-1")
+        finally:
+            app.chain_call = saved_call
+            app.WRITE_SETTLE, app.WRITE_POLL = saved_settle, saved_poll
         self.assertEqual(result["status"], "done")
         self.assertTrue(result["verified"])
 

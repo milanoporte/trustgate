@@ -51,15 +51,22 @@ TRANSIENT = re.compile(
     re.IGNORECASE,
 )
 
-# Failures that can only happen before a transaction exists, so retrying them
-# cannot submit the same write twice.
-PRESUBMIT = re.compile(
-    r"Unable to read the Studio chain id|fetch failed|ETIMEDOUT|ENETUNREACH|"
-    r"socket hang up|ECONNRESET|timed out",
-    re.IGNORECASE,
-)
+# No text is treated as proof that a transaction was never created. Even a
+# refused argument or a low balance can be printed by a run whose output lost the
+# hash line, and calling that "not sent" is what invited a second broadcast. So a
+# write with no hash is always "unknown" and is settled by reading the chain.
 
 TX_HASH = re.compile(r"Write Transaction Hash:\s*(0x[0-9a-fA-F]{64})")
+
+# Every write keeps its full, untouched CLI output on disk. The parsed status is
+# a conclusion about that text, so the text itself has to survive the process.
+WRITE_LOG_DIR = os.environ.get(
+    "TRUSTGATE_WRITE_LOG", os.path.join(HERE, "logs", "writes"))
+# How long a write with no observable outcome has to stay absent from the chain
+# before it may be called "not landed" instead of "unknown".
+WRITE_SETTLE = float(os.environ.get("TRUSTGATE_WRITE_SETTLE", "90"))
+# How often the chain is read while waiting for a write to settle.
+WRITE_POLL = float(os.environ.get("TRUSTGATE_WRITE_POLL", "4"))
 REVERTED = re.compile(r"FINISHED_WITH_ERROR|leader execution result: ERROR", re.IGNORECASE)
 
 MAX_CONTENT = 8000
@@ -80,7 +87,16 @@ CLI_SLOTS = threading.BoundedSemaphore(4)
 
 
 def _run_cli(argv, timeout=180, attempts=5):
-    """Run the genlayer CLI, retrying only on transient network failures."""
+    """Run the genlayer CLI, retrying only when nothing can have been sent.
+
+    Two rules keep a write from being executed twice:
+
+      * the caller decides the number of attempts -- every write passes
+        ``attempts=1``, so this function can never re-run one;
+      * the output is returned whole, never trimmed. A truncated tail can drop
+        the ``Write Transaction Hash`` line and leave only a timeout message,
+        which is how a submitted transaction used to look unsubmitted.
+    """
     last = ""
     for attempt in range(attempts):
         try:
@@ -95,8 +111,14 @@ def _run_cli(argv, timeout=180, attempts=5):
             continue
 
         out = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", errors="replace")
+        if TX_HASH.search(out):
+            # A hash means a transaction exists. Re-running the command would
+            # apply the same state change again, whatever else the text says.
+            return proc.returncode, out
         if TRANSIENT.search(out) or "sim_getFeeConfig" in out:
-            last = out.strip()[-400:]
+            last = out
+            if attempt + 1 >= attempts:
+                break
             time.sleep(4 + attempt * 3)
             continue
         return proc.returncode, out
@@ -304,49 +326,107 @@ def chain_call(contract, method, args):
     return _result_payload(out)
 
 
-def chain_write(contract, method, args, attempts=3):
-    """Send one write and report what actually happened to it.
+def chain_write(contract, method, args):
+    """Send one write, once, and report only what the output can prove.
 
-    A write is never blindly retried: once the CLI has produced a transaction
-    hash the transaction exists, and sending it again would apply the same
-    state change twice (an audit row, a new verdict). Retries happen only when
-    the output proves the transaction was never submitted -- the client could
-    not even read the chain id or the estimate step died before signing.
+    The transaction is never re-sent by this function, and no message is read as
+    proof that nothing was broadcast: the CLI can print a timeout, an argument
+    complaint or a chain-id failure after the transaction exists, and a truncated
+    tail can remove the hash line that would have shown it. So the conclusions
+    drawn here are deliberately narrow:
 
-    Returns a dict with a `status` of:
-      * ``accepted``    -- consensus reached and the call executed
-      * ``reverted``    -- consensus (or simulation) ran the call and it failed
-      * ``undetermined``-- the CLI returned without telling us the outcome; the
-                          transaction may or may not be on chain
-    plus ``consensus``, ``tx_hash`` and ``detail``.
+      * ``accepted``/``reverted``/``undetermined`` -- the output carried a hash,
+        so the transaction exists and its status is read from that output;
+      * ``unknown`` -- no hash, whatever else the text says. The caller settles
+        this by reading chain state and must never send the write again.
     """
     argv = _argv("write", contract, method, args)
-    out = ""
-    for attempt in range(attempts):
-        code, out = _run_cli(argv, timeout=600, attempts=1)
-        tx_hash = TX_HASH.search(out)
-        if tx_hash:
-            break
-        if PRESUBMIT.search(out):
-            # The transaction was never created, so a retry cannot duplicate it.
-            time.sleep(3 + attempt * 3)
-            continue
-        break
+    started = time.time()
+    code, out = _run_cli(argv, timeout=600, attempts=1)
+    log = record_write(contract, method, code, out, started)
 
     tx_hash = TX_HASH.search(out)
     detail = out.strip()[-500:]
     common = {
         "tx_hash": tx_hash.group(1) if tx_hash else "",
         "detail": detail,
+        "log": log,
+        "elapsed": round(time.time() - started, 1),
     }
 
-    if REVERTED.search(out):
-        return {"status": "reverted", "consensus": "REJECTED", **common}
-    if "UNDETERMINED" in out:
-        return {"status": "undetermined", "consensus": "UNDETERMINED", **common}
-    if "ACCEPTED" in out:
-        return {"status": "accepted", "consensus": "ACCEPTED", **common}
-    return {"status": "undetermined", "consensus": "UNKNOWN", **common}
+    if tx_hash:
+        # A transaction exists. Whatever happens next, it must never be re-sent.
+        if REVERTED.search(out):
+            return {"status": "reverted", "consensus": "REJECTED", **common}
+        if "UNDETERMINED" in out:
+            return {"status": "undetermined", "consensus": "UNDETERMINED", **common}
+        if "ACCEPTED" in out:
+            return {"status": "accepted", "consensus": "ACCEPTED", **common}
+        return {"status": "undetermined", "consensus": "UNKNOWN", **common}
+
+    # No hash, whatever the text says (including a printed "UNDETERMINED"): the
+    # write may be on chain. It is never called "not sent" and never re-sent; the
+    # caller settles it by reading.
+    return {"status": "unknown", "consensus": "UNKNOWN", **common}
+
+
+def record_write(contract, method, code, out, started):
+    """Persist the untouched CLI output for one write and return its path."""
+    try:
+        os.makedirs(WRITE_LOG_DIR, exist_ok=True)
+        name = "%d-%d-%s.log" % (int(started), os.getpid(), uuid.uuid4().hex[:8])
+        path = os.path.join(WRITE_LOG_DIR, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("contract: %s\nmethod: %s\nexit: %s\nstarted: %s\n\n%s"
+                         % (contract, method, code, started, out))
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        return ""
+    return path
+
+
+def settle_write(write, check, caller):
+    """Decide what an inconclusive write did, using reads only.
+
+    ``check`` is an idempotent read that returns True once the state this write
+    wanted is visible on chain. Nothing here can send a transaction.
+
+    Returns ``(landed, status)``; status is ``landed`` when the chain shows the
+    write's effect and ``unsettled`` when it does not (or a read failed) within
+    ``WRITE_SETTLE`` seconds. There is no third answer: the text of a write that
+    produced no hash is never trusted in either direction.
+
+    A ``reverted`` write is treated as a decision about *this transaction*, not
+    about the caller's request. Both contracts reject a write whose id already
+    holds the same result, so a revert can coexist with a valid, already-stored
+    answer for the exact bytes in question. The read decides: it must match this
+    request's bytes or checklist before anything is reported, and a reverted
+    write is never given the waiting loop -- either the state is already there or
+    the answer is "no".
+    """
+    reverted = write.get("status") == "reverted"
+    try:
+        if check():
+            return True, "landed"
+    except ChainError:
+        pass
+    if reverted:
+        return False, "unsettled"
+    # A broadcast transaction shows up within seconds, and one that was never
+    # signed never shows up. Waiting is the only honest way to tell them apart.
+    deadline = time.time() + WRITE_SETTLE
+    while time.time() < deadline:
+        time.sleep(WRITE_POLL)
+        try:
+            if check():
+                return True, "landed"
+        except ChainError:
+            continue
+    return False, "unsettled"
+
+
+
 
 
 class ChainError(RuntimeError):
@@ -976,15 +1056,20 @@ def do_scan(content, content_id=None, job_id=None):
         if chain_call(SCANNER, "verdict_matches", [content_id, content]) is not True:
             raise ChainError(write["detail"] or "the scanner rejected the write")
 
-    matched = chain_call(SCANNER, "verdict_matches", [content_id, content])
-    if matched is not True:
-        # Undetermined (or landed without our bytes): report the uncertainty,
-        # never a verdict that no read has tied to this content.
+    def digest_matches():
+        return chain_call(SCANNER, "verdict_matches", [content_id, content]) is True
+
+    landed, _settled = settle_write(write, digest_matches, "scan_text")
+    if not landed:
+        # The write may or may not be on chain and no read ties a verdict to
+        # these bytes. Report the uncertainty, never a verdict that no read has
+        # confirmed, and never send the write again.
         return {
             "content_id": content_id,
             "status": "undetermined",
             "consensus": write["consensus"],
             "tx_hash": write["tx_hash"],
+            "log": write.get("log", ""),
             "reason": "the scan write is not verified on chain yet; "
                       "no verdict is returned until a read confirms the digest",
             "explorer": f"https://explorer-studio.genlayer.com/address/{SCANNER}",
@@ -1037,14 +1122,22 @@ def do_audit(agent, task, criteria, output, urls_json="[]", job_id=None):
         registered = chain_write(AUDITOR, "register", ["trustgate"])
         if registered["status"] == "reverted":
             raise ChainError(registered["detail"] or "register was rejected")
+
+        def agent_registered():
+            return (chain_call(AUDITOR, "get_agent", [agent]) or {}).get("registered") is True
+
+        done, _settled = settle_write(registered, agent_registered, "register")
         state = chain_call(AUDITOR, "get_agent", [agent]) or {}
-        if not state.get("registered"):
+        if not done or not state.get("registered"):
             return {
                 "agent": agent,
                 "status": "undetermined",
                 "consensus": registered["consensus"],
                 "tx_hash": registered["tx_hash"],
-                "reason": "agent registration is not confirmed on chain yet",
+                "log": registered.get("log", ""),
+                "reason": "agent registration is not confirmed on chain yet; "
+                          "the write is not re-sent and no audit is submitted "
+                          "until the registration is read back",
             }
 
     expected_index = int(state.get("audits", 0)) + 1
@@ -1064,7 +1157,11 @@ def do_audit(agent, task, criteria, output, urls_json="[]", job_id=None):
     if write["status"] == "reverted":
         raise ChainError(write["detail"] or "the auditor rejected the audit")
 
-    landed, record = verify_audit_record(agent, expected_index, labels)
+    def row_landed():
+        ok, _row = verify_audit_record(agent, expected_index, labels)
+        return ok
+
+    landed, _settled = settle_write(write, row_landed, "submit_audit")
     if not landed:
         return {
             "agent": agent,
@@ -1072,9 +1169,13 @@ def do_audit(agent, task, criteria, output, urls_json="[]", job_id=None):
             "consensus": write["consensus"],
             "tx_hash": write["tx_hash"],
             "expected_index": expected_index,
-            "reason": "no stored audit row matches this job yet; the record is not "
-                      "reported until a read verifies the index and checklist",
+            "log": write.get("log", ""),
+            "reason": "no stored audit row matches this job yet; the write is "
+                      "not re-sent and no record is reported until a read "
+                      "verifies the index and the checklist",
         }
+
+    _ok, record = verify_audit_record(agent, expected_index, labels)
 
     cache_drop("stats", "agent:" + agent.lower())
     return {

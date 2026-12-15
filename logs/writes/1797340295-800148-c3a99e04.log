@@ -1,0 +1,8 @@
+contract: 0xc
+method: submit_audit
+exit: 0
+started: 1797340295.2386303
+
+Write Transaction Hash:
+0xabababababababababababababababababababababababababababababababab
+Error: Write 0xabababababababababababababababababababababababababababababababab transaction was decided as ACCEPTED; leader execution result: FINISHED_WITH_ERROR.

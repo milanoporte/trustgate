@@ -55,21 +55,29 @@ concurrent consensus rounds. A job can be read only by the key that created it.
 Three rules follow from the job model, because a chain write is not a HTTP call
 that can be retried:
 
-- **One send per job.** The CLI is invoked once per write. A retry happens only
-  when the output proves no transaction exists yet (the client could not read the
-  chain id, or the estimate step died before signing). Once a transaction hash
-  appears, the write is never sent again, whatever happens afterwards.
+- **One send per job, and it stays sent.** The CLI is invoked exactly once per
+  write -- there is no retry path at all -- and its complete output is saved under
+  `logs/writes/` before the status is decided. A timeout or a cut-off tail is not
+  evidence that nothing was submitted: the `Write Transaction Hash` line can be
+  truncated away and leave only the timeout message behind, which is how a landed
+  transaction used to look unsubmitted. So no text is read as proof of
+  non-submission -- not a timeout, not an unreadable chain id, not an argument
+  complaint, not a balance error. A hash decides the status when it is there; when
+  it is not, the write is `unknown` and only a read can settle it.
 - **`done` means verified.** Before reporting a result the service reads the
   state back: for a scan, `verdict_matches(content_id, content)` must be true, so
   the verdict is provably about the bytes the caller sent; for an audit, the row
   at the agent's next index must exist and its checklist must equal the one
   derived from this request. A record that cannot be tied to the job is never
   returned.
-- **`undetermined` is its own state.** When the CLI returns without a decision,
-  the job is marked `undetermined` with the transaction hash and a reason.
-  Polling that job re-reads the chain (never re-sends) and upgrades it to `done`
-  once the state is visible. `error` is reserved for a transaction that was
-  decided *against* us (a revert) or a request the service refused.
+- **A write with no visible outcome is settled by reading, not by resending.**
+  When the output carries no hash, the job waits up to `TRUSTGATE_WRITE_SETTLE`
+  seconds (default 90, polled every `TRUSTGATE_WRITE_POLL` seconds) re-reading
+  chain state. If the write shows up, the job is `done`; if it does not, the job
+  is `undetermined` with the reason and the path of the saved CLI output. Polling
+  that job re-reads the chain (never re-sends) and upgrades it to `done` once the
+  state is visible. `error` is reserved for a transaction that was decided
+  *against* us (a revert) or a request the service refused.
 
 **The audit target is the signing account.** `submit_audit` is stored under
 `gl.message.sender_address` in the contract, so the only auditable agent from
@@ -154,7 +162,7 @@ Environment overrides: `TRUSTGATE_DB`, `GENLAYER_BIN`, `SCANNER_ADDR`,
 python3 tests/test_trustgate.py
 ```
 
-68 tests, no network, no fixtures. They cover the CLI-output parser (the
+78 tests, no network, no fixtures. They cover the CLI-output parser (the
 fragile boundary, including malformed and deeply nested input), input
 validation, key hashing and revocation, per-key scoping of listings, the exact
 daily quota (no double-counting; a boundary race that admits exactly one call
@@ -165,13 +173,15 @@ re-seeded as zero), the creation throttle, concurrent key creation never
 overshooting the cap, the job concurrency cap and slot release on start
 failure, and cache expiry.
 
-The v0.5.0 additions test the three review findings directly: a transaction that
-was *decided* but whose call failed is not reported as accepted, a transaction
-that exists is never re-sent, a pre-submit failure is retried once, an
-undetermined write is reported as undetermined (and no verdict is returned), a
-foreign audit target is refused before any chain call, the checklist
-re-derivation matches the contract's rules, and a stored audit row is only
-accepted when its index, agent and checklist all match this job.
+The v0.5.1 additions test the review finding directly: a transaction that was
+*decided* but whose call failed is not reported as accepted, a write is sent
+exactly once and never re-run even when the output looks transient, a truncated
+tail never hides the hash (the whole output is returned and stored on disk), a
+write with no hash is never called "not sent" and never replayed, an inconclusive
+write is settled by reading the chain and is reported as `undetermined` only when
+no read can confirm it, a foreign audit target is refused before any chain call,
+the checklist re-derivation matches the contract's rules, and a stored audit row
+is only accepted when its index, agent and checklist all match this job.
 
 ## What this is not
 
