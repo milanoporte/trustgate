@@ -5,6 +5,7 @@ trustgate.db-wal
 service.log
 SMOKE_KEY.txt
 DEMO_KEY.txt
+logs/
 
 # python
 __pycache__/
@@ -18,4 +19,5 @@ Thumbs.db
 .vscode/
 .idea/
 
+# local backups made by deploy scripts
 *.bak-*

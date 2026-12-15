@@ -603,10 +603,23 @@ class ChainWriteTests(unittest.TestCase):
 
     def setUp(self):
         self.saved_cli = app._run_cli
+        self.saved_log_dir = app.WRITE_LOG_DIR
+        self.log_dir = tempfile.mkdtemp(prefix="tg-writes-")
+        app.WRITE_LOG_DIR = self.log_dir
         self.calls = []
 
     def tearDown(self):
         app._run_cli = self.saved_cli
+        app.WRITE_LOG_DIR = self.saved_log_dir
+        for name in os.listdir(self.log_dir):
+            try:
+                os.unlink(os.path.join(self.log_dir, name))
+            except OSError:
+                pass
+        try:
+            os.rmdir(self.log_dir)
+        except OSError:
+            pass
 
     def script(self, outputs):
         queue = list(outputs)

@@ -1,6 +1,0 @@
-contract: 0xc
-method: submit_audit
-exit: 0
-started: 1797340295.2354047
-
-Error: Unable to read the Studio chain id from https://studio.genlayer.com/api
